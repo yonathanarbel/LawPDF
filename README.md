@@ -37,9 +37,9 @@ the reading session. Search results are suggestions, not verified matches.
 The “world's best” line expresses the creator's vision, not an independently
 tested ranking. **Version 0.2.45 is a public beta.**
 
-The **0.2.93 release candidate** restores signed updates with a new signing identity.
+The **0.2.94 release candidate** restores signed updates with a new signing identity.
 Existing installations will need a one-time manual upgrade after publication.
-See the [0.2.93 release notes](docs/releases/v0.2.93.md).
+See the [0.2.94 release notes](docs/releases/v0.2.94.md).
 
 ## Download
 

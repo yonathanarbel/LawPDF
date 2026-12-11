@@ -31,4 +31,4 @@ Android has a separate release gate: lifecycle/process-death/provider-permission
 
 For Android emulator verification, build `assembleDebug assembleDebugAndroidTest`, install both APKs on a disposable AVD, and run `scripts/verify-android-persistence.py --adb <SDK>/platform-tools/adb --serial emulator-<port> --avd-name <QA-AVD>`. The driver first runs four lifecycle/provider-copy checks, then commits a mark, force-stops the app, and restores it in a different process. It refuses physical devices and an unexpected AVD name.
 
-Version 0.2.93 changes the pinned identity. Earlier clients need a one-time manual installation; include that instruction prominently in the release notes. The publisher verifies the tagged source public key before accepting package signatures.
+Version 0.2.94 changes the pinned identity. Earlier clients need a one-time manual installation; include that instruction prominently in the release notes. The publisher verifies the tagged source public key before accepting package signatures.

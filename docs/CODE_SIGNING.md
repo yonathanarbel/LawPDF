@@ -18,12 +18,12 @@ The private update-signing key lives in the maintainer's macOS Keychain and is n
 
 See [Privacy and local data](PRIVACY.md) for network behavior and [Releasing](RELEASING.md) for the release procedure.
 
-## Identity transition in 0.2.93
+## Identity transition in 0.2.94
 
 The previous signing identity became unavailable on the maintainer's accessible
-computers. With the maintainer's authorization, 0.2.93 introduces a new public
+computers. With the maintainer's authorization, 0.2.94 introduces a new public
 key and the Keychain service `LawPDF release manifest signing v2`.
-Versions through 0.2.92 require a one-time manual installation of 0.2.93; their
+Versions through 0.2.92 require a one-time manual installation of 0.2.94; their
 existing pinned key cannot authenticate this transition. The previous public
 key is retained only for historical verification and regression tests, not as
 an accepted current update authority.
