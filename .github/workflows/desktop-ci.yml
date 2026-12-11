@@ -82,6 +82,8 @@ jobs:
       - name: Test release preparation without network
         if: runner.os == 'Linux'
         run: python3 -B -m unittest discover -s tools -p test_prepare_release.py
+      - name: Test release signing identity checks
+        run: python3 -B -m unittest discover -s tools -p test_publish_signed_release.py
       - name: Verify public runtime assets
         run: python tools/verify_release_manifest.py --require-platform-library
       - name: Verify Markdown exports

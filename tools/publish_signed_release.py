@@ -16,11 +16,11 @@ import tempfile
 import zipfile
 
 REPO = "yonathanarbel/LawPDF"
-PUBLIC_KEY = "dbf757b2f5ada6da73691bb4134b914d372f6526365d58ce4c36ec4b75363caf"
 NAMES = {"LawPDFSetup-x64.exe", "LawPDF-windows-portable-x64.zip", "LawPDF-macos.zip", "LawPDF-linux-x86_64.tar.gz"}
 # Existing v1 clients accept exactly these three automatic-update artifacts.
 SIGNED_NAMES = NAMES - {"LawPDF-linux-x86_64.tar.gz"}
 ROOT = Path(__file__).resolve().parent.parent
+PUBLIC_KEY = (ROOT / "packaging/update-public-key.hex").read_text().strip()
 
 def command(*args, capture=False):
     return subprocess.run(args, check=True, text=True,
@@ -39,6 +39,11 @@ def sha(path):
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+def verify_source_key(source_key_file):
+    require(source_key_file["encoding"] == "base64", "Unexpected source key encoding")
+    source_key = base64.b64decode(source_key_file["content"]).decode("ascii").strip()
+    require(source_key == PUBLIC_KEY, "Release packages pin a different update key; rebuild before signing")
 
 def verify_checksum_file(work):
     # Windows and macOS checksum fragments retain their native line endings.
@@ -64,6 +69,7 @@ def main():
     tag = f"v{version}"
     record = json.loads((ROOT / f"packaging/releases/{tag}.json").read_bytes())
     require(record["version"] == version, "Wrong maintainer record version")
+    require(re.fullmatch(r"[a-f0-9]{64}", PUBLIC_KEY), "Invalid pinned update key")
     commit = record["commit"]
     release_id = record["release_id"]
     manifest_hash = record["manifest_sha256"]
@@ -73,6 +79,8 @@ def main():
     require(release["tag_name"] == tag, "Unexpected release tag")
     require(release["draft"], "Refusing to alter an already published release")
     require(api(f"git/ref/tags/{tag}")["object"]["sha"] == commit, "Tag moved")
+    source_key_file = api(f"contents/packaging/update-public-key.hex?ref={commit}")
+    verify_source_key(source_key_file)
     require(len(set(record["required_runs"])) >= 2, "Missing release and desktop build evidence")
     verified_workflows = set()
     release_run_id = None
@@ -130,6 +138,7 @@ def main():
     evidence_path = work / "RELEASE-VERIFICATION.json"
     evidence_path.write_text(json.dumps({"schema": "lawpdf-release-verification-v1",
         "version": version, "commit": commit, "required_runs": record["required_runs"],
+        "signing_public_key": PUBLIC_KEY,
         "verified_packages": [{"name": name, "sha256": sha(work / name), "bytes": (work / name).stat().st_size} for name in sorted(NAMES)], "windows_installation": installation}, indent=2) + "\n")
     # Verify the existing checksum file too; never replace the built packages.
     verify_checksum_file(work)

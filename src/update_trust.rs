@@ -141,6 +141,15 @@ mod tests {
         assert!(verify(&json, &signature).is_err()); // test key is never the production authority
     }
     #[test]
+    fn signing_identity_transition_rejects_the_previous_release_key() {
+        let manifest = include_str!("../tests/fixtures/updates/v0.2.45-manifest.json");
+        let signature = include_str!("../packaging/releases/v0.2.45.sig");
+        let previous_key = include_str!("../packaging/update-public-key-v1.hex").trim();
+        assert!(verify_with_key(manifest, signature, previous_key).is_ok());
+        assert!(verify(manifest, signature).is_err());
+        assert!(VerifyingKey::from_bytes(&decode_hex::<32>(PUBLIC_KEY.trim()).unwrap()).is_ok());
+    }
+    #[test]
     fn even_signed_manifests_reject_wrong_identity_and_artifact_paths() {
         for change in 0..3 {
             let mut value = manifest();

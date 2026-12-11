@@ -14,7 +14,7 @@ A release is made from a curated source commit, with private research and traini
      /private/tmp/lawpdf-release/UPDATE-MANIFEST.sig
    ```
 
-   The initial key was created in macOS Keychain with the utility's `init` operation. Do not export it into a source file or shell argument. Keep an approved secure recovery plan for the signing identity; losing it interrupts automatic-update continuity.
+   The current v2 key was created in macOS Keychain with the utility's `init` operation. Do not export it into a source file or shell argument. The maintainer has a private recovery kit outside the public checkout. Test recovery against the official pinned public key before relying on a backup; never include private recovery material in Git, CI, or release assets. Losing the identity interrupts automatic-update continuity.
 6. Upload the detached signature, verify it against the committed public key, and exercise staging/restart/rollback with disposable app installations. The actual packages remain unchanged after their hashes are signed. Publish only after the gate evidence and accurate signing-status/install notes are attached.
 
 The reusable workflows are manually dispatched from `main`. To prepare a version, run
@@ -30,3 +30,5 @@ The source signing policy is separate from platform credentials. Until SignPath 
 Android has a separate release gate: lifecycle/process-death/provider-permission instrumentation, local annotation restoration, flattened-export semantics, and an Android signing identity. A desktop release does not certify Android. Do not publish an Android production build based solely on desktop checks.
 
 For Android emulator verification, build `assembleDebug assembleDebugAndroidTest`, install both APKs on a disposable AVD, and run `scripts/verify-android-persistence.py --adb <SDK>/platform-tools/adb --serial emulator-<port> --avd-name <QA-AVD>`. The driver first runs four lifecycle/provider-copy checks, then commits a mark, force-stops the app, and restores it in a different process. It refuses physical devices and an unexpected AVD name.
+
+Version 0.2.93 changes the pinned identity. Earlier clients need a one-time manual installation; include that instruction prominently in the release notes. The publisher verifies the tagged source public key before accepting package signatures.

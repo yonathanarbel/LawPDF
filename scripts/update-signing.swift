@@ -5,7 +5,7 @@ import Security
 import CryptoKit
 
 enum SigningError: Error { case invalidArguments, keychain(OSStatus), missingKey, publicKeyMismatch }
-let service = "LawPDF release manifest signing v1"
+let service = "LawPDF release manifest signing v2"
 let account = "lawpdf-maintainer"
 
 func signingKey(create: Bool) throws -> Curve25519.Signing.PrivateKey {

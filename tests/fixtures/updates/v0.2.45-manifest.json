@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "purpose": "lawpdf-update-v1",
+  "repository": "yonathanarbel/LawPDF",
+  "version": "0.2.45",
+  "commit": "db9cabf8cbcdf56fe2746a963d13f75aa694b7b8",
+  "assets": [
+    {
+      "name": "LawPDFSetup-x64.exe",
+      "sha256": "ebe29c07c79652c264ae8656f4881db90d26f1c03adbfef399499b3c42ed2ab1",
+      "bytes": 37983764
+    },
+    {
+      "name": "LawPDF-windows-portable-x64.zip",
+      "sha256": "2e2c705146e1e5cf8df9c1c1cfc6201a1aa6485a36f37e7256d6d877262ea209",
+      "bytes": 47443026
+    },
+    {
+      "name": "LawPDF-macos.zip",
+      "sha256": "8ad075c62cfb2ffd39a6f79e65708e9415ec058cf77a687ab9a6cf8adaede422",
+      "bytes": 49437970
+    }
+  ]
+}

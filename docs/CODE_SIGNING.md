@@ -17,3 +17,19 @@ The application pins the public key in `packaging/update-public-key.hex`. A rele
 The private update-signing key lives in the maintainer's macOS Keychain and is not committed, placed in CI artifacts, or printed by the signing utility. This is application-level update authentication; it does not grant Apple notarization or Windows Authenticode status. GitHub build attestations provide separate provenance evidence. Losing the private key requires an explicit trust-key transition or manual installation of a new trusted application; do not silently generate a replacement key for an existing public key.
 
 See [Privacy and local data](PRIVACY.md) for network behavior and [Releasing](RELEASING.md) for the release procedure.
+
+## Identity transition in 0.2.93
+
+The previous signing identity became unavailable on the maintainer's accessible
+computers. With the maintainer's authorization, 0.2.93 introduces a new public
+key and the Keychain service `LawPDF release manifest signing v2`.
+Versions through 0.2.92 require a one-time manual installation of 0.2.93; their
+existing pinned key cannot authenticate this transition. The previous public
+key is retained only for historical verification and regression tests, not as
+an accepted current update authority.
+
+The maintainer keeps a tested private recovery kit outside the public source
+checkout. It can restore the same identity on another Mac without relying on
+iCloud. Recovery must verify the derived public key against the official source
+before importing it, and must never overwrite a different existing identity.
+Never add private recovery material to Git, CI artifacts, or release assets.
