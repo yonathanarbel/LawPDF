@@ -23,10 +23,10 @@ See [Privacy and local data](PRIVACY.md) for network behavior and [Releasing](RE
 The previous signing identity became unavailable on the maintainer's accessible
 computers. With the maintainer's authorization, 0.2.94 introduces a new public
 key and the Keychain service `LawPDF release manifest signing v2`.
-Versions through 0.2.92 require a one-time manual installation of 0.2.94; their
-existing pinned key cannot authenticate this transition. The previous public
-key is retained only for historical verification and regression tests, not as
-an accepted current update authority.
+If you use 0.2.92 or earlier, install the [latest release](https://github.com/yonathanarbel/LawPDF/releases/latest)
+manually once. You can go directly to 0.2.95 without installing 0.2.94 first.
+Older versions cannot verify the new key. LawPDF keeps the previous public
+key only for historical verification and regression tests.
 
 The maintainer keeps a tested private recovery kit outside the public source
 checkout. It can restore the same identity on another Mac without relying on
