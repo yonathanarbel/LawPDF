@@ -974,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn reveal_uses_a_linear_clock_and_finishes_after_3_2_seconds() {
+    fn reveal_uses_a_linear_clock_and_finishes_within_a_second() {
         let reveal = ReviewReveal {
             page_index: 0,
             page_rect: Rect::NOTHING,
@@ -987,9 +987,9 @@ mod tests {
             galleys: Vec::new(),
         };
         assert_eq!(reveal.progress(10.0), Some(0.0));
-        assert!((reveal.progress(10.8).unwrap() - 0.25).abs() < 1e-5);
-        assert!((reveal.progress(11.6).unwrap() - 0.5).abs() < 1e-5);
-        assert!(!reveal.finished(13.19));
-        assert!(reveal.finished(13.21));
+        assert!((reveal.progress(10.2).unwrap() - 0.25).abs() < 1e-5);
+        assert!((reveal.progress(10.4).unwrap() - 0.5).abs() < 1e-5);
+        assert!(!reveal.finished(10.79));
+        assert!(reveal.finished(10.81));
     }
 }

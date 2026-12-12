@@ -615,6 +615,8 @@ pub fn prepare_liquid_mode2_document_with_timing(
     // cross-page footnote.
     apply_final_displayed_body_role_rescue(&mut blocks, &mut block_source_lines, &decoded);
     rescue_omitted_keep_source_lines(&mut blocks, &mut block_source_lines, &decoded);
+    restore_scanned_sections_and_notes(&mut blocks, &mut block_source_lines, &decoded);
+    restore_uppercase_displays(&mut blocks, &mut block_source_lines, &decoded);
     let mut warnings = if runtime.native_line_model_active() {
         vec![format!(
             "Review Mode uses {} raw no-stack emissions.",

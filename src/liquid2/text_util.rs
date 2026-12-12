@@ -427,7 +427,18 @@ pub(super) fn lm2_recover_source_title_on_page(
             continue;
         }
         if lm2_front_matter_stop_text(&text) || lm2_generic_title_label(&text) {
-            if matches!(normalize_text(&text).as_str(), "article" | "articles") {
+            // Law reviews also label student articles NOTE or NOTES. Short
+            // all-caps title lines beneath this label look like author names
+            // in isolation. Restrict this exception to a leading display label.
+            let label = normalize_text(&text);
+            if matches!(label.as_str(), "article" | "articles")
+                || (matches!(label.as_str(), "note" | "notes")
+                    && parts.is_empty()
+                    && line.centered
+                    && line.page_index == 0
+                    && line.line_index <= 3
+                    && uppercase_ratio(&text) >= 0.82)
+            {
                 parts.clear();
                 lines.clear();
                 has_hidden_part = false;

@@ -2417,6 +2417,196 @@ pub(super) fn lm2_standalone_callout_block(text: &str) -> bool {
         || leading_callout_marker_end(trimmed).is_some_and(|end| end == trimmed.len())
 }
 
+/// OCR can read a note's definition while losing its raised callout. Keep
+/// definitions available under Notes without inventing a link into the prose.
+/// Font size and alignment from synthetic text boxes are not reliable cues.
+pub(super) fn restore_scanned_sections_and_notes(
+    blocks: &mut Vec<LiquidBlock>,
+    sources: &mut Vec<LiquidBlockSourceLines>,
+    decoded: &[(DeepLiquidSourceLine, Lm2Action)],
+) {
+    use LiquidBlockRole::{Heading, Marginalia, Noise};
+    if !decoded.iter().any(|(line, _)| line.synthetic_text_geometry) {
+        return;
+    }
+    let mut last_on_page = HashMap::<usize, usize>::new();
+    let mut rows = HashMap::new();
+    for (line, _) in decoded
+        .iter()
+        .filter(|(line, _)| line.synthetic_text_geometry)
+    {
+        let last = last_on_page.entry(line.page_index).or_default();
+        *last = (*last).max(line.line_index);
+        rows.insert((line.page_index, line.line_index), line);
+    }
+    let mut last_note = None;
+    let mut continuations = Vec::new();
+    for source in sources.iter_mut() {
+        let [row] = source.lines.as_mut_slice() else {
+            continue;
+        };
+        let Some(line) = rows.get(&(row.page_index, row.line_index)) else {
+            continue;
+        };
+        let Some(block) = blocks.get_mut(source.block_index) else {
+            continue;
+        };
+        if block.role == Noise
+            && !line.doc_repeated_edge_text
+            && lm2_substantive_section_heading(&block.text)
+            && heading_text_like(&block.text)
+            && !block.text.contains(|ch: char| ch.is_ascii_digit())
+            && word_count(&block.text) <= 16
+        {
+            block.role = Heading;
+            row.role = Heading;
+            continue;
+        }
+        let Some(marker) = leading_explicit_numbered_note_marker(&block.text) else {
+            continue;
+        };
+        let at_end = last_on_page[&row.page_index] - row.line_index;
+        let known = line.in_footnote_zone && line.role_hint == Some(Marginalia);
+        let continues = last_note == Some((row.page_index, marker))
+            && at_end <= 1
+            && (has_legal_note_cue(&normalize_text(&block.text))
+                || (block.text.contains('(') && !block.text.contains(')')));
+        if !known && !continues {
+            continue;
+        }
+        block.role = Marginalia;
+        row.role = Marginalia;
+        row.note_markers = vec![marker];
+        last_note = Some((row.page_index + 1, marker + 1));
+        if at_end == 1 && block.text.contains('(') && !block.text.contains(')') {
+            continuations.push((source.block_index, row.page_index, row.line_index + 1));
+        }
+    }
+    // A year on the final OCR line of an open parenthetical is sometimes
+    // classified as a folio. Require both the punctuation and adjacent source.
+    for (i, page, line) in continuations.into_iter().rev() {
+        let Some(next) = blocks.get(i + 1) else {
+            continue;
+        };
+        let Some(year) = next.text.trim().strip_suffix(").") else {
+            continue;
+        };
+        if next.role != Noise || year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(source) = sources.iter_mut().find(|row| row.block_index == i + 1) else {
+            continue;
+        };
+        let [tail] = source.lines.as_mut_slice() else {
+            continue;
+        };
+        if (tail.page_index, tail.line_index) != (page, line) {
+            continue;
+        }
+        tail.role = Marginalia;
+        let text = next.text.clone();
+        append_line(&mut blocks[i].text, &text);
+        lm2_merge_block_sources(i, i + 1, sources);
+        lm2_remove_block(i + 1, blocks, sources);
+    }
+}
+
+/// A displayed notice can be split into apparent section headings with a
+/// contact line dropped as page furniture. Require a prose lead-in, an
+/// uninterrupted run of capitalized rows, and a final cited sentence.
+pub(super) fn restore_uppercase_displays(
+    blocks: &mut Vec<LiquidBlock>,
+    sources: &mut Vec<LiquidBlockSourceLines>,
+    decoded: &[(DeepLiquidSourceLine, Lm2Action)],
+) {
+    use LiquidBlockRole::{Heading, Noise, Paragraph, Quote};
+    for start in (1..blocks.len()).rev() {
+        if start >= blocks.len()
+            || blocks[start].role != Heading
+            || blocks[start - 1].role != Paragraph
+            || !blocks[start - 1].text.trim_end().ends_with(':')
+        {
+            continue;
+        }
+        let Some(end) =
+            (start + 1..blocks.len()).find(|&i| !matches!(blocks[i].role, Heading | Noise))
+        else {
+            continue;
+        };
+        if blocks[end].role != Paragraph
+            || !blocks[end]
+                .text
+                .contains(crate::layout_roles::CALLOUT_START)
+            || blocks[start..=end]
+                .iter()
+                .any(|b| uppercase_ratio(&b.text) < 0.98)
+        {
+            continue;
+        }
+        let source = |i| {
+            sources
+                .iter()
+                .find(|row| row.block_index == i)
+                .map(|row| row.lines.as_slice())
+        };
+        let Some(lead) = source(start - 1).and_then(|lines| lines.last()) else {
+            continue;
+        };
+        let mut previous = lead;
+        let mut text = String::new();
+        let mut valid = true;
+        for (i, block) in blocks.iter().enumerate().take(end + 1).skip(start) {
+            let Some(lines) = source(i).filter(|lines| !lines.is_empty()) else {
+                valid = false;
+                break;
+            };
+            if !text.is_empty() {
+                if text.ends_with('-')
+                    && decoded.iter().any(|(line, _)| {
+                        line.page_index == previous.page_index
+                            && line.line_index == previous.line_index
+                            && line.text.trim_end().ends_with(['\u{2}', '\u{ad}'])
+                    })
+                {
+                    text.pop();
+                } else if !text.ends_with('-') {
+                    text.push(' ');
+                }
+            }
+            text.push_str(block.text.trim());
+            for line in lines {
+                if line.page_index != lead.page_index
+                    || previous.line_index.checked_add(1) != Some(line.line_index)
+                {
+                    valid = false;
+                    break;
+                }
+                previous = line;
+            }
+        }
+        if !valid
+            || previous.line_index.saturating_sub(lead.line_index) < 4
+            || text.split_whitespace().count() < 20
+        {
+            continue;
+        }
+        blocks[start] = LiquidBlock {
+            role: Quote,
+            text,
+            label: None,
+        };
+        for donor in (start + 1..=end).rev() {
+            lm2_merge_block_sources(start, donor, sources);
+            lm2_remove_block(donor, blocks, sources);
+        }
+        if let Some(source) = sources.iter_mut().find(|row| row.block_index == start) {
+            for line in &mut source.lines {
+                line.role = Quote;
+            }
+        }
+    }
+}
+
 pub(super) fn lm2_merge_block_sources(
     target: usize,
     donor: usize,

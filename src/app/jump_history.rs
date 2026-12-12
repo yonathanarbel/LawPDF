@@ -219,7 +219,7 @@ mod tests {
         doc.pages = vec![crate::model::PageInfo::new(612.0, 792.0); 4];
         doc.native_text = vec![String::new(); 4];
         doc.native_text_loaded = vec![true; 4];
-        doc.text_chars = vec![Some(Vec::new()); 4];
+        doc.text_chars = vec![Some(Vec::new().into()); 4];
         let rect = PdfRect::new(70.0, 580.0, 180.0, 650.0);
         doc.links = vec![
             vec![PageLink {
@@ -455,7 +455,7 @@ mod tests {
         second.pages = vec![crate::model::PageInfo::new(612.0, 792.0); 4];
         second.native_text = vec![String::new(); 4];
         second.native_text_loaded = vec![true; 4];
-        second.text_chars = vec![Some(Vec::new()); 4];
+        second.text_chars = vec![Some(Vec::new().into()); 4];
         let link_rect = PdfRect::new(70.0, 580.0, 180.0, 650.0);
         second.links = vec![
             vec![PageLink {

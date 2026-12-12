@@ -341,7 +341,9 @@ pub struct LoadedDocument {
     pub pages: Vec<PageInfo>,
     pub native_text: Vec<String>,
     pub native_text_loaded: Vec<bool>,
-    pub text_chars: Vec<Option<Vec<PageTextChar>>>,
+    /// Share immutable glyph buffers between live tabs, Review jobs and snapshots.
+    /// Replacing a page never mutates a snapshot held by a reader.
+    pub text_chars: Vec<Option<std::sync::Arc<[PageTextChar]>>>,
     pub links: Vec<Vec<PageLink>>,
     pub links_loaded: bool,
     /// Fast-opening mode keeps opening, searching, and rendering responsive by

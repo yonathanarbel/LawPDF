@@ -19,6 +19,7 @@ const OPENING_PREVIEW_MIN_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub struct OpenedDocument {
     pub document: LoadedDocument,
+    pub ocr_states: Vec<crate::model::OcrPageState>,
     pub revision: FileRevision,
     pub annotations: Vec<EditorAnnotation>,
     pub recovery_pending: bool,
@@ -521,6 +522,11 @@ pub fn spawn_render_worker(
                                     revision_and_recovery,
                                 );
                                 Ok(OpenedDocument {
+                                    ocr_states: crate::ocr::load_ocr_cache(
+                                        &path,
+                                        &revision,
+                                        document.page_count,
+                                    ),
                                     document,
                                     revision,
                                     annotations,

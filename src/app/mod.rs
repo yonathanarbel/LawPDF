@@ -16,6 +16,7 @@ mod footnote_sources_ui;
 mod foreign_annotations;
 #[cfg(test)]
 mod frame_bench;
+mod journal;
 mod jump_history;
 mod motion;
 #[cfg(target_os = "linux")]
@@ -34,6 +35,7 @@ mod review_margin_ui;
 mod review_paragraph;
 mod review_references;
 mod review_reveal;
+mod review_source;
 mod save_as;
 mod search_state;
 mod selection_state;
@@ -93,8 +95,7 @@ use crate::model::{
     SearchHit, SearchSource, Tool,
 };
 use crate::ocr::{
-    OcrEvent, load_ocr_cache, save_ocr_cache, spawn_local_ocr_save_job, spawn_ocr_job,
-    spawn_openrouter_ocr_save_job,
+    OcrEvent, spawn_local_ocr_save_job, spawn_ocr_job, spawn_openrouter_ocr_save_job,
 };
 use crate::pdf_backend::{
     LAWPDF_COMMENT_ID_PREFIX, PdfEngine, export_text, sidecar_path_for_export,
@@ -469,7 +470,6 @@ pub struct PdfEditorApp {
     pending_markdown_copy: bool,
     pending_markdown_request: Option<PendingMarkdownRequest>,
     liquid_notice_dismissed: bool,
-    review_feedback_prompt_visible: bool,
     review_feedback_dialog_open: bool,
     review_feedback_sending: bool,
     review_feedback_comment: String,
@@ -481,8 +481,11 @@ pub struct PdfEditorApp {
     liquid_theme_follows_appearance: bool,
     liquid_tx: Sender<LiquidEvent>,
     liquid_rx: Receiver<LiquidEvent>,
-    liquid_mode2_tx: Sender<LiquidMode2Event>,
-    liquid_mode2_rx: Receiver<LiquidMode2Event>,
+    // Dropping the owner invalidates both preview and full results, including
+    // events queued before an OCR restart or a switch back to the same runtime.
+    review_jobs: HashMap<u64, review_source::Job>,
+    liquid_mode2_tx: Sender<review_source::ReviewResult>,
+    liquid_mode2_rx: Receiver<review_source::ReviewResult>,
     chat_ui: ChatUi,
     update_ui: UpdateUi,
     notices: VecDeque<Notice>,
@@ -540,6 +543,7 @@ pub struct PdfEditorApp {
     /// #29 provenance dual-view: source bboxes (per page) to highlight in the
     /// fixed-layout view after the reader ⌘-clicks a reflowed block. Empty = none.
     liquid_provenance_highlight: Vec<(usize, PdfRect)>,
+    pending_source_lines: Vec<(usize, usize)>,
     /// #29 show-hidden-furniture toggle: when true, the reader renders the blocks
     /// normally hidden for display (headers/footers/TOC/noise/tables) as dimmed,
     /// role-tagged lines instead of dropping them.
@@ -579,6 +583,7 @@ pub struct PdfEditorApp {
     marker_opacity: f32,
     marker_preset_index: usize,
     comment_color_index: usize,
+    journal: journal::JournalWriter,
     pending_annotation_saves: HashMap<PathBuf, PendingAnnotationSave>,
     active_annotation_saves: HashMap<PathBuf, PendingAnnotationSave>,
     annotation_save_generation: u64,
@@ -623,7 +628,6 @@ pub struct PdfEditorApp {
     review_derived: ReviewDerivedCache,
     review_source_geometry: Option<ReviewSourceGeometry>,
     /// Document epoch whose Review fast cache has already been probed on disk.
-    liquid_mode2_fast_cache_probed_epoch: Option<u64>,
     settings_save_due: Option<Instant>,
     chrome: ChromeState,
 }
@@ -864,14 +868,11 @@ impl ReviewDerivedCache {
     }
 }
 
-/// Source-line geometry for the loaded PDF, used to map Review Mode blocks
-/// back to page rectangles (table crops, provenance highlights). Extracting it
-/// walks every page and runs the layout hint models, so it is computed once
-/// per document and refreshed only when more pages finish loading.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ReviewSourceGeometry {
-    document_epoch: u64,
-    loaded_pages: usize,
+    // A replacement may not change the loaded page count. Track the exact
+    // buffers used by each page, without keeping their glyphs alive.
+    pages: HashMap<usize, std::sync::Weak<[PageTextChar]>>,
     rects: Arc<HashMap<(usize, usize), PdfRect>>,
 }
 
@@ -1451,7 +1452,6 @@ impl PdfEditorApp {
             pending_markdown_copy: false,
             pending_markdown_request: None,
             liquid_notice_dismissed: false,
-            review_feedback_prompt_visible: false,
             review_feedback_dialog_open: false,
             review_feedback_sending: false,
             review_feedback_comment: String::new(),
@@ -1463,6 +1463,7 @@ impl PdfEditorApp {
             liquid_theme_follows_appearance: true,
             liquid_tx,
             liquid_rx,
+            review_jobs: HashMap::new(),
             liquid_mode2_tx,
             liquid_mode2_rx,
             chat_ui,
@@ -1516,6 +1517,7 @@ impl PdfEditorApp {
             review_active_heading: None,
             review_heading_screen_rects: Vec::new(),
             liquid_provenance_highlight: Vec::new(),
+            pending_source_lines: Vec::new(),
             liquid_show_hidden_furniture: false,
             liquid_hide_footnotes: false,
             tts_controller,
@@ -1552,6 +1554,7 @@ impl PdfEditorApp {
             marker_opacity: 0.45,
             marker_preset_index: 0,
             comment_color_index: 0,
+            journal: journal::JournalWriter::default(),
             pending_annotation_saves: HashMap::new(),
             active_annotation_saves: HashMap::new(),
             annotation_save_generation: 0,
@@ -1595,7 +1598,6 @@ impl PdfEditorApp {
             allow_window_close: false,
             review_derived: ReviewDerivedCache::default(),
             review_source_geometry: None,
-            liquid_mode2_fast_cache_probed_epoch: None,
             settings_save_due: None,
             chrome: ChromeState::default(),
         };
@@ -1748,6 +1750,8 @@ impl PdfEditorApp {
     fn apply_tab_state(&mut self, tab: DocumentTab, ctx: &Context) {
         let tab_zoom = normalized_pdf_zoom(tab.zoom);
         let tab_target_zoom = normalized_pdf_zoom(tab.target_zoom);
+        self.liquid_provenance_highlight.clear();
+        self.pending_source_lines.clear();
         self.document = Some(tab.document);
         self.document_layout_cache = None;
         self.thumbnail_layout_cache = None;
@@ -1896,16 +1900,19 @@ impl PdfEditorApp {
             return;
         }
         if review_ready || self.view_mode == DocumentViewMode::LiquidMode2 {
+            let anchor = (self.view_mode == DocumentViewMode::LiquidMode2)
+                .then_some(self.search_state.review_anchor)
+                .flatten();
             self.set_view_mode(DocumentViewMode::LiquidMode2, ctx);
+            self.review_reveal = None;
             self.review_pdf_split = true;
-            if let LiquidState::Ready(document) = &self.liquid_mode2_state.clone() {
-                if self.liquid_provenance_highlight.is_empty() {
-                    self.liquid_provenance_highlight =
-                        self.liquid_block_provenance_rects(document, 0);
-                    if let Some((page, _)) = self.liquid_provenance_highlight.first().copied() {
-                        self.scroll_target_page = Some(page);
-                    }
-                }
+            if let LiquidState::Ready(document) = self.liquid_mode2_state.clone() {
+                let block = anchor
+                    .or_else(|| review_reveal::first_block_on_page(&document, self.page_index))
+                    .unwrap_or(0);
+                self.liquid_scroll_to_block = Some(block);
+                self.liquid_scroll_instant = true;
+                self.show_review_source(&document, block);
             }
             ctx.request_repaint();
             return;
@@ -2050,6 +2057,7 @@ impl PdfEditorApp {
         self.pending_document_links
             .retain(|(epoch, _, _)| *epoch != closing_epoch);
         self.annotation_sessions.remove(&closing_epoch);
+        self.review_jobs.remove(&closing_epoch);
         let closing_pending_markdown = self
             .pending_markdown_request
             .as_ref()
@@ -2530,6 +2538,7 @@ impl PdfEditorApp {
     ) -> Result<DocumentTab, String> {
         let crate::render_worker::OpenedDocument {
             document,
+            ocr_states,
             revision,
             annotations,
             recovery_pending,
@@ -2547,8 +2556,6 @@ impl PdfEditorApp {
         let optimized = document.optimized;
         let fit_width_on_first_draw = self.settings.zoom_for_document(&document.path).is_none();
         let zoom = self.zoom_for_document(&document.path);
-        let ocr_states = load_ocr_cache(&document.path, page_count)
-            .unwrap_or_else(|| vec![OcrPageState::Idle; page_count]);
         let liquid_feedback = load_liquid_feedback(&document.path).unwrap_or_default();
         let comment_count = annotations
             .iter()
@@ -3000,6 +3007,19 @@ impl PdfEditorApp {
         }
     }
 
+    fn ocr_result_sender(&self, page_count: usize) -> Sender<OcrEvent> {
+        if let Some(session) = self.annotation_sessions.get(&self.document_epoch) {
+            crate::ocr::cached_events(
+                session.revision.clone(),
+                page_count,
+                self.ocr_tx.clone(),
+                self.repaint_context.clone(),
+            )
+        } else {
+            worker_waking_sender(self.ocr_tx.clone(), self.repaint_context.clone())
+        }
+    }
+
     fn start_ocr(&mut self) {
         let Some(document) = self.document.as_ref() else {
             return;
@@ -3016,7 +3036,7 @@ impl PdfEditorApp {
             self.document_epoch,
             pdf_path,
             page_count,
-            worker_waking_sender(self.ocr_tx.clone(), self.repaint_context.clone()),
+            self.ocr_result_sender(page_count),
             self.render_tx.clone(),
         );
         self.status = "OCR started in the background.".to_owned();
@@ -3100,7 +3120,7 @@ impl PdfEditorApp {
                     destination.clone(),
                     initial_ocr_text,
                     api_key,
-                    worker_waking_sender(self.ocr_tx.clone(), self.repaint_context.clone()),
+                    self.ocr_result_sender(page_count),
                     self.render_tx.clone(),
                 );
                 "Cloud OCR (OpenRouter)"
@@ -3113,7 +3133,7 @@ impl PdfEditorApp {
                     page_sizes,
                     destination.clone(),
                     initial_ocr_text,
-                    worker_waking_sender(self.ocr_tx.clone(), self.repaint_context.clone()),
+                    self.ocr_result_sender(page_count),
                     self.render_tx.clone(),
                 );
                 "OCR"
@@ -3133,7 +3153,10 @@ impl PdfEditorApp {
         let mut current_ocr_text_changed = false;
 
         while let Ok(event) = self.ocr_rx.try_recv() {
-            let mut error_notice = match &event.state {
+            let error_notice = match &event.state {
+                OcrPageState::Failed(error) if event.page_index == usize::MAX => {
+                    Some(error.clone())
+                }
                 OcrPageState::Failed(error) => Some(format!(
                     "OCR failed on page {}: {error}",
                     event.page_index + 1
@@ -3152,11 +3175,6 @@ impl PdfEditorApp {
                     }
                     current_ocr_text_changed |= was_done;
                     if was_done {
-                        if let Some(document) = self.document.as_ref() {
-                            if let Err(error) = save_ocr_cache(&document.path, &self.ocr_states) {
-                                error_notice = Some(format!("Could not save OCR cache: {error}"));
-                            }
-                        }
                         if self.chat_ui.state.messages.is_empty() {
                             self.chat_ui.state.document_context = None;
                             self.chat_ui.state.context_estimated_tokens = None;
@@ -3171,9 +3189,6 @@ impl PdfEditorApp {
                     let was_done = matches!(event.state, OcrPageState::Done(_));
                     *state = event.state;
                     if was_done {
-                        if let Err(error) = save_ocr_cache(&tab.document.path, &tab.ocr_states) {
-                            error_notice = Some(format!("Could not save OCR cache: {error}"));
-                        }
                         if tab.chat_state.messages.is_empty() {
                             tab.chat_state.document_context = None;
                             tab.chat_state.context_estimated_tokens = None;
@@ -3326,11 +3341,14 @@ impl PdfEditorApp {
                         Ok(enriched) => {
                             if let Some(tab) = self.tabs.iter_mut().find(|tab| {
                                 tab.document_epoch == document_epoch && tab.document.path == path
-                            }) && let Err(error) =
-                                merge_document_enrichment(&mut tab.document, &enriched)
-                            {
-                                self.push_error_notice(error);
-                                continue;
+                            }) {
+                                tab.review_source_geometry = None;
+                                if let Err(error) =
+                                    merge_document_enrichment(&mut tab.document, &enriched)
+                                {
+                                    self.push_error_notice(error);
+                                    continue;
+                                }
                             }
                             if self.is_current_document(document_epoch, &path) {
                                 let merge_result = self
@@ -3342,6 +3360,7 @@ impl PdfEditorApp {
                                     });
                                 match merge_result {
                                     Ok(()) => {
+                                        self.review_source_geometry = None;
                                         self.document_layout_cache = None;
                                         self.thumbnail_layout_cache = None;
                                         self.annotation_list_cache = None;
@@ -3560,7 +3579,7 @@ impl PdfEditorApp {
                             self.text_char_errors.remove(&(document_epoch, page_index));
                             if let Some(document) = self.document.as_mut() {
                                 if let Some(slot) = document.text_chars.get_mut(page_index) {
-                                    *slot = Some(chars);
+                                    *slot = Some(chars.into());
                                     ctx.request_repaint();
                                 }
                             }
@@ -3571,7 +3590,7 @@ impl PdfEditorApp {
                             self.push_error_notice(error);
                             if let Some(document) = self.document.as_mut() {
                                 if let Some(slot) = document.text_chars.get_mut(page_index) {
-                                    *slot = Some(Vec::new());
+                                    *slot = Some(Arc::from([]));
                                 }
                             }
                         }
@@ -3804,7 +3823,13 @@ impl PdfEditorApp {
             .iter_mut()
             .find(|tab| tab.document_epoch == document_epoch && tab.document.path.as_path() == path)
         {
+            self.review_jobs.remove(&document_epoch);
             tab.document = document.clone();
+            tab.liquid_mode2_state = LiquidState::Idle;
+            tab.liquid_mode2_complete = false;
+            tab.liquid_mode2_preview_spawned = false;
+            tab.liquid_mode2_full_spawned = false;
+            tab.review_source_geometry = None;
             tab.page_textures.clear();
             tab.thumbnail_textures.clear();
             tab.scroll_target_page = Some(page_index);
@@ -3815,6 +3840,11 @@ impl PdfEditorApp {
 
         if self.is_current_document(document_epoch, path) {
             self.document = Some(document);
+            self.liquid_mode2_state = LiquidState::Idle;
+            self.reset_liquid_mode2_jobs();
+            self.review_source_geometry = None;
+            self.pending_source_lines.clear();
+            self.liquid_provenance_highlight.clear();
             self.document_layout_cache = None;
             self.thumbnail_layout_cache = None;
             self.annotation_list_cache = None;
@@ -3978,65 +4008,11 @@ impl PdfEditorApp {
         collect_liquid_source_pages_for(document, &self.ocr_states)
     }
 
-    fn collect_liquid_source_pages_with_layout_text(
-        &self,
-        document: &LoadedDocument,
-    ) -> Vec<String> {
-        let layout_pages =
-            layout_roles::source_pages_from_text_chars(&document.pages, &document.text_chars);
-        (0..document.page_count)
-            .map(|page_index| {
-                let native = document
-                    .native_text
-                    .get(page_index)
-                    .map(|text| text.trim())
-                    .unwrap_or_default();
-                let layout = layout_pages
-                    .get(page_index)
-                    .and_then(Option::as_deref)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                let ocr = self
-                    .ocr_states
-                    .get(page_index)
-                    .and_then(OcrPageState::text)
-                    .unwrap_or_default();
-                if should_prefer_ocr_page_text(native, ocr) {
-                    ocr.to_owned()
-                } else if !layout.is_empty() {
-                    layout.to_owned()
-                } else if !native.is_empty() {
-                    native.to_owned()
-                } else {
-                    ocr.to_owned()
-                }
-            })
-            .collect()
-    }
-
-    fn liquid_selected_text_override_pages(&self, document: &LoadedDocument) -> Vec<bool> {
-        (0..document.page_count)
-            .map(|page_index| {
-                let native = document
-                    .native_text
-                    .get(page_index)
-                    .map(|text| text.trim())
-                    .unwrap_or_default();
-                let ocr = self
-                    .ocr_states
-                    .get(page_index)
-                    .and_then(OcrPageState::text)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                !ocr.is_empty() && (native.is_empty() || should_prefer_ocr_page_text(native, ocr))
-            })
-            .collect()
-    }
-
     fn set_view_mode(&mut self, mode: DocumentViewMode, ctx: &Context) {
         // #29: returning to a reading view clears any stale source-provenance highlight.
         if mode != DocumentViewMode::Pdf {
             self.liquid_provenance_highlight.clear();
+            self.pending_source_lines.clear();
         }
         if self.view_mode == mode {
             if mode == DocumentViewMode::Liquid {
@@ -4068,13 +4044,7 @@ impl PdfEditorApp {
             self.sidebar_tab = SidebarTab::Pages;
             self.thumbnail_scroll_target = Some(self.page_index);
         }
-        if matches!(
-            mode,
-            DocumentViewMode::Liquid | DocumentViewMode::LiquidMode2
-        ) {
-            self.review_feedback_prompt_visible = true;
-        } else {
-            self.review_feedback_prompt_visible = false;
+        if mode == DocumentViewMode::Pdf {
             self.review_feedback_dialog_open = false;
         }
         match mode {
@@ -4094,6 +4064,7 @@ impl PdfEditorApp {
     fn set_review_runtime_choice(&mut self, choice: Lm2RuntimeChoice, ctx: &Context) {
         if self.liquid_mode2_runtime_choice != choice {
             self.stop_liquid_tts();
+            self.review_jobs.remove(&self.document_epoch);
             self.liquid_mode2_runtime_choice = choice;
             self.liquid_mode2_state = LiquidState::Idle;
             self.liquid_mode2_complete = false;
@@ -4187,8 +4158,12 @@ impl PdfEditorApp {
         let Some(document) = self.document.as_ref() else {
             return;
         };
-        let pages = self.collect_liquid_source_pages_with_layout_text(document);
-        let selected_text_overrides = self.liquid_selected_text_override_pages(document);
+        let (pages, selected_text_overrides) = review_source::select_text(
+            &document.pages,
+            &document.text_chars,
+            &document.native_text,
+            &self.ocr_states,
+        );
         let (layout_hints, source_line_hints) =
             layout_roles::layout_hints_and_source_lines_for_pages(
                 &document.pages,
@@ -4284,9 +4259,9 @@ impl PdfEditorApp {
     }
 
     fn reset_liquid_mode2_jobs(&mut self) {
+        self.review_jobs.remove(&self.document_epoch);
         self.apply_review_prepare_flags(review_prepare_flags_after_restart());
         self.liquid_mode2_allow_full = false;
-        self.liquid_mode2_fast_cache_probed_epoch = None;
     }
 
     fn ensure_liquid_mode2_started(&mut self, ctx: &Context) {
@@ -4307,32 +4282,8 @@ impl PdfEditorApp {
                 request.ocr_attempted
                     && self.is_current_document(request.document_epoch, &request.path)
             });
-        // Probe the on-disk fast cache once per document, not on every frame
-        // of the "waiting for pages" phase: each probe is several syscalls
-        // plus a stat of every model asset, on the UI thread.
-        let probe_fast_cache = !rebuilding_from_ocr
-            && !self.liquid_mode2_preview_spawned
-            && !self.liquid_mode2_full_spawned
-            && self.liquid_mode2_fast_cache_probed_epoch != Some(self.document_epoch);
-        if probe_fast_cache {
-            self.liquid_mode2_fast_cache_probed_epoch = Some(self.document_epoch);
-        }
-        if probe_fast_cache
-            && let Some(document) = self.document.as_ref().and_then(|source| {
-                load_fast_cached_liquid_mode2_document(
-                    &source.path,
-                    self.settings.liquid_mode2_use_pymupdf_blocks,
-                    self.settings.liquid_mode2_use_pp_footnote_regions,
-                    self.liquid_mode2_runtime_choice,
-                )
-            })
-        {
-            self.liquid_mode2_state = LiquidState::Ready(Arc::new(document));
-            self.liquid_mode2_complete = true;
-            self.liquid_mode2_preview_spawned = true;
-            self.liquid_mode2_full_spawned = true;
-            self.status = "Review Mode ready from cache.".to_owned();
-            ctx.request_repaint();
+        if !rebuilding_from_ocr && self.checking_review_cache(ctx) {
+            self.liquid_mode2_state = LiquidState::PreparingText;
             return;
         }
 
@@ -4435,16 +4386,14 @@ impl PdfEditorApp {
             return;
         };
         let limit = page_limit.min(document.page_count);
-        let mut pages = self.collect_liquid_source_pages_with_layout_text(document);
-        pages.truncate(limit);
-        let selected_text_overrides = self.liquid_selected_text_override_pages(document);
-        let mut deep_source_lines = layout_roles::deep_source_lines_for_pages_with_text_overrides(
-            &document.pages,
-            &document.text_chars,
-            &pages,
-            &selected_text_overrides,
+        let input = review_source::ReviewInput::capture(document, &self.ocr_states, limit);
+        let generation = Arc::downgrade(
+            &self
+                .review_jobs
+                .entry(self.document_epoch)
+                .or_default()
+                .token,
         );
-        deep_source_lines.retain(|line| line.page_index < limit);
         // When a separate opening-pages preview job already exists, the full
         // job must not repeat that preview before its full pass.
         let skip_progressive_preview = !preview_only && self.liquid_mode2_preview_spawned;
@@ -4452,8 +4401,8 @@ impl PdfEditorApp {
             document_epoch: self.document_epoch,
             path: document.path.clone(),
             title: document.title.clone(),
-            pages,
-            deep_source_lines,
+            pages: Vec::new(),
+            deep_source_lines: Vec::new(),
             use_pymupdf_blocks: self.settings.liquid_mode2_use_pymupdf_blocks,
             use_pp_footnote_regions: self.settings.liquid_mode2_use_pp_footnote_regions,
             external_emissions_path: None,
@@ -4473,7 +4422,21 @@ impl PdfEditorApp {
             self.liquid_mode2_state = LiquidState::Preparing;
         }
         self.liquid_mode2_complete = false;
-        spawn_liquid_mode2_job(request, self.liquid_mode2_tx.clone(), ctx.clone());
+        let tx = self.liquid_mode2_tx.clone();
+        let repaint = ctx.clone();
+        spawn_liquid_mode2_job(
+            request,
+            generation,
+            move |request| input.prepare(request),
+            move |event| {
+                if event.generation.strong_count() == 0 {
+                    return;
+                }
+                let indexes = event.result.as_ref().ok().map(review_source::Indexes::new);
+                let _ = tx.send(review_source::ReviewResult::Finished(event, indexes));
+                repaint.request_repaint();
+            },
+        );
         ctx.request_repaint_after(RENDER_POLL_INTERVAL);
     }
 
@@ -4484,39 +4447,12 @@ impl PdfEditorApp {
         if !matches!(self.liquid_mode2_state, LiquidState::Idle) {
             return;
         }
-        // Always accept a cached Review. Never start extract/model work on open:
-        // that is the hitch the user feels, and a large PDF may never be Reviewed.
-        if self.try_load_cached_review(ctx) {
-            return;
-        }
+        self.checking_review_cache(ctx);
         if should_precompute_review_on_open(page_count) {
             self.liquid_mode2_state = LiquidState::PreparingText;
             self.liquid_mode2_complete = false;
             self.ensure_liquid_mode2_started(ctx);
         }
-    }
-
-    fn try_load_cached_review(&mut self, ctx: &Context) -> bool {
-        if self.liquid_mode2_preview_spawned || self.liquid_mode2_full_spawned {
-            return false;
-        }
-        let Some(document) = self.document.as_ref().and_then(|source| {
-            load_fast_cached_liquid_mode2_document(
-                &source.path,
-                self.settings.liquid_mode2_use_pymupdf_blocks,
-                self.settings.liquid_mode2_use_pp_footnote_regions,
-                self.liquid_mode2_runtime_choice,
-            )
-        }) else {
-            return false;
-        };
-        self.liquid_mode2_state = LiquidState::Ready(Arc::new(document));
-        self.liquid_mode2_complete = true;
-        self.liquid_mode2_preview_spawned = true;
-        self.liquid_mode2_full_spawned = true;
-        self.status = "Review Mode ready from cache.".to_owned();
-        ctx.request_repaint();
-        true
     }
 
     fn request_full_review_prepare(&mut self, ctx: &Context) {
@@ -4525,7 +4461,21 @@ impl PdfEditorApp {
     }
 
     fn poll_liquid_mode2_results(&mut self, ctx: &Context) {
-        while let Ok(event) = self.liquid_mode2_rx.try_recv() {
+        use review_source::ReviewResult;
+        while let Ok(message) = self.liquid_mode2_rx.try_recv() {
+            let (event, indexes) = match message {
+                ReviewResult::CacheMiss(epoch, token) => {
+                    if token.strong_count() > 0 {
+                        self.finish_review_cache_probe(epoch);
+                    }
+                    continue;
+                }
+                ReviewResult::Finished(event, indexes) => (event, indexes),
+            };
+            if event.generation.strong_count() == 0 {
+                continue;
+            }
+            self.finish_review_cache_probe(event.document_epoch);
             let event_targets_current_document =
                 self.is_current_document(event.document_epoch, &event.path);
             let event_is_current = event_targets_current_document
@@ -4573,15 +4523,10 @@ impl PdfEditorApp {
                                     || warning.contains("footnote link ranker failed")
                             })
                             .cloned()
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "{review_name} ready; {} noise line(s) removed.",
-                                    document.noise_lines_removed
-                                )
-                            })
+                            .unwrap_or_else(|| "Ready".to_owned())
                     } else {
                         format!(
-                            "{review_name}: first {} page(s) ready; finishing the document in the background...",
+                            "{review_name}: first {} page(s) ready.",
                             preview_page_count.unwrap_or(0)
                         )
                     };
@@ -4598,14 +4543,31 @@ impl PdfEditorApp {
             };
 
             if event_is_current {
+                // A preview's animation targets no longer match the final layout.
+                if complete {
+                    self.review_reveal = None;
+                }
                 self.liquid_mode2_state = next_state.0;
+                if let (LiquidState::Ready(document), Some(indexes)) =
+                    (&self.liquid_mode2_state, indexes)
+                {
+                    self.install_review_indexes(&Arc::clone(document), indexes);
+                }
                 self.liquid_mode2_complete = complete && completed_document.is_some();
+                if self.liquid_mode2_complete {
+                    self.liquid_mode2_preview_spawned = true;
+                    self.liquid_mode2_full_spawned = true;
+                }
 
                 self.status = next_state.1;
                 ctx.request_repaint();
             } else if let Some(tab) = event_tab_index.and_then(|index| self.tabs.get_mut(index)) {
                 tab.liquid_mode2_state = next_state.0;
                 tab.liquid_mode2_complete = complete && completed_document.is_some();
+                if tab.liquid_mode2_complete {
+                    tab.liquid_mode2_preview_spawned = true;
+                    tab.liquid_mode2_full_spawned = true;
+                }
                 tab.status = next_state.1;
             }
             let pending_matches = self
@@ -4793,6 +4755,7 @@ impl PdfEditorApp {
             if self.review_pdf_split {
                 self.page_index = hit.page_index;
                 self.liquid_provenance_highlight.clear();
+                self.pending_source_lines.clear();
             }
         }
         ctx.request_repaint();
@@ -5197,6 +5160,7 @@ impl PdfEditorApp {
         if let Err(error) = self.render_tx.send(request) {
             self.pending_text_chars.remove(&page_index);
             if !error.is_full() {
+                self.pending_source_lines.clear();
                 self.push_error_notice("PDF render worker stopped.");
             }
             false
@@ -5363,6 +5327,8 @@ impl PdfEditorApp {
             return;
         };
 
+        self.pending_source_lines.clear();
+        self.liquid_provenance_highlight.clear();
         self.pending_resume_fraction = None;
         if let Some(state) = self.sbs_pane_states.get_mut(&self.document_epoch) {
             state.destination_fraction = None;
@@ -5773,22 +5739,21 @@ impl PdfEditorApp {
             return;
         }
 
-        let ready = match self.view_mode {
-            DocumentViewMode::Liquid => match &self.liquid_state {
-                LiquidState::Ready(document) => Some((
-                    document.title.clone(),
-                    liquid_outline_items(&document.blocks),
-                )),
-                _ => None,
-            },
-            DocumentViewMode::LiquidMode2 => match &self.liquid_mode2_state {
-                LiquidState::Ready(document) => Some((
-                    document.title.clone(),
-                    liquid_outline_items(&document.blocks),
-                )),
-                _ => None,
-            },
-            DocumentViewMode::Pdf => None,
+        // The sidebar and masthead must share the same index. Rebuilding the
+        // outline on each split-view frame costs more than drawing the text.
+        let state = match self.view_mode {
+            DocumentViewMode::Liquid => &self.liquid_state,
+            _ => &self.liquid_mode2_state,
+        };
+        let ready = if let LiquidState::Ready(document) = state {
+            let document = Arc::clone(document);
+            self.refresh_review_derived(&document);
+            Some((
+                document.title.clone(),
+                Arc::clone(&self.review_derived.outline),
+            ))
+        } else {
+            None
         };
 
         let Some((title, outline)) = ready else {
@@ -5816,7 +5781,7 @@ impl PdfEditorApp {
 
         let mut clicked_target = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for item in &outline {
+            for item in outline.iter() {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(14.0 * item.level.saturating_sub(1) as f32);
                     let response = ui
@@ -6817,6 +6782,7 @@ impl PdfEditorApp {
                 .map_or(self.page_index, |(page, _)| *page);
             let target = command.page_target(current, page_count);
             self.liquid_provenance_highlight.clear();
+            self.pending_source_lines.clear();
             self.go_to_page(target);
         }
         let highlights = self.liquid_provenance_highlight.clone();
@@ -8027,7 +7993,12 @@ impl PdfEditorApp {
             && self.tts_controller.speaking_block == Some(block_index);
         let speech_underlay = speaking.then(|| ui.painter().add(egui::Shape::Noop));
         self.review_reveal_block.set(Some(block_index));
-        let inner = egui::Frame::NONE.show(ui, |ui| self.draw_liquid_block(ui, block));
+        let continued_abstract = block.role == LiquidBlockRole::Abstract
+            && block_index > 0
+            && document.blocks[block_index - 1].role == LiquidBlockRole::Abstract;
+        let inner = egui::Frame::NONE.show(ui, |ui| {
+            self.draw_liquid_block(ui, block, continued_abstract)
+        });
         self.review_reveal_block.set(None);
         if let Some(shape) = speech_underlay {
             let accent = self.liquid_footnote_marker_color();
@@ -8205,21 +8176,14 @@ impl PdfEditorApp {
             // #29: ⌘/Ctrl-click a reflowed block jumps to the fixed-layout page view and
             // highlights the source bboxes this block was assembled from.
             if command_active && !self.review_pdf_split {
-                let rects = self.liquid_block_provenance_rects(document, block_index);
-                if let Some((page, _)) = rects.first().copied() {
+                if review_source::page_for_block(document, block_index).is_some() {
                     self.record_jump_origin();
-                    self.liquid_provenance_highlight = rects;
-                    self.scroll_target_page = Some(page);
+                    self.show_review_source(document, block_index);
                     self.set_view_mode(DocumentViewMode::Pdf, ui.ctx());
                 }
             } else if self.review_pdf_split || command_active {
-                let rects = self.liquid_block_provenance_rects(document, block_index);
-                if let Some((page, _)) = rects.first().copied() {
-                    self.record_jump_origin();
-                    self.liquid_provenance_highlight = rects;
-                    self.page_index = page;
-                    self.scroll_target_page = Some(page);
-                }
+                self.record_jump_origin();
+                self.show_review_source(document, block_index);
             } else if let Some(number) = clicked_marker.or(hovered_marker) {
                 if self.chrome.margin_notes_live {
                     // The note is already beside the line; the callout opens it in full.
@@ -8299,6 +8263,53 @@ impl PdfEditorApp {
         ui.add_space(6.0);
     }
 
+    fn show_review_source(&mut self, document: &LiquidDocument, block: usize) {
+        let lines = liquid_block_source_lines(document, block);
+        let Some(first) = lines.first() else { return };
+        self.page_index = first.page_index;
+        self.scroll_target_page = Some(first.page_index);
+        self.liquid_provenance_highlight.clear();
+        self.pending_source_lines = lines
+            .iter()
+            .map(|line| (line.page_index, line.line_index))
+            .collect();
+        self.finish_source_highlight();
+    }
+
+    /// Cached Review documents can be ready before any native character boxes.
+    /// Keep the requested jump until those pages arrive, including after a
+    /// queue-full retry. A later selection or tab change replaces the request.
+    fn finish_source_highlight(&mut self) {
+        if self.pending_source_lines.is_empty() {
+            return;
+        }
+        let Some(loaded) = &self.document else { return };
+        let mut missing: Vec<_> = self
+            .pending_source_lines
+            .iter()
+            .map(|&(page, _)| page)
+            .filter(|&page| loaded.text_chars.get(page).is_some_and(Option::is_none))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
+            missing.dedup();
+            let path = loaded.path.clone();
+            for page in missing {
+                self.enqueue_text_chars(&path, page);
+            }
+            return;
+        }
+        let lines = std::mem::take(&mut self.pending_source_lines);
+        if let Some(geometry) =
+            self.review_source_geometry_for_pages(lines.iter().map(|&(page, _)| page))
+        {
+            self.liquid_provenance_highlight = lines
+                .iter()
+                .filter_map(|line| geometry.get(line).map(|rect| (line.0, *rect)))
+                .collect();
+        }
+    }
+
     fn liquid_block_provenance_rects(
         &mut self,
         document: &LiquidDocument,
@@ -8308,7 +8319,9 @@ impl PdfEditorApp {
         if refs.is_empty() {
             return Vec::new();
         }
-        let Some(geometry) = self.review_source_geometry_for_current_document() else {
+        let Some(geometry) =
+            self.review_source_geometry_for_pages(refs.iter().map(|line| line.page_index))
+        else {
             return Vec::new();
         };
         refs.iter()
@@ -8320,42 +8333,34 @@ impl PdfEditorApp {
             .collect()
     }
 
-    /// Source-line rectangles for the loaded document, extracted once and
-    /// refreshed only when more pages have finished loading text.
-    fn review_source_geometry_for_current_document(
+    fn review_source_geometry_for_pages(
         &mut self,
+        pages: impl IntoIterator<Item = usize>,
     ) -> Option<Arc<HashMap<(usize, usize), PdfRect>>> {
         let loaded = self.document.as_ref()?;
-        let loaded_pages = loaded
-            .text_chars
-            .iter()
-            .filter(|chars| chars.is_some())
-            .count();
-        let fresh = self
+        let cache = self
             .review_source_geometry
-            .as_ref()
-            .is_some_and(|geometry| {
-                geometry.document_epoch == self.document_epoch
-                    && geometry.loaded_pages == loaded_pages
-            });
-        if !fresh {
-            let deep =
-                crate::layout_roles::deep_source_lines_for_pages(&loaded.pages, &loaded.text_chars);
-            let mut rects = HashMap::with_capacity(deep.len());
-            for line in &deep {
-                rects
-                    .entry((line.page_index, line.line_index))
-                    .or_insert_with(|| PdfRect::new(line.left, line.bottom, line.right, line.top));
+            .get_or_insert_with(Default::default);
+        for index in pages {
+            let buffer = loaded.text_chars.get(index).and_then(Option::as_ref);
+            let Some(page) = loaded.pages.get(index) else {
+                continue;
+            };
+            if let Some(previous) = cache.pages.get(&index) {
+                if buffer.is_some_and(|chars| previous.ptr_eq(&Arc::downgrade(chars))) {
+                    continue;
+                }
+                cache.pages.remove(&index);
+                Arc::make_mut(&mut cache.rects).retain(|(p, _), _| *p != index);
             }
-            self.review_source_geometry = Some(ReviewSourceGeometry {
-                document_epoch: self.document_epoch,
-                loaded_pages,
-                rects: Arc::new(rects),
-            });
+            if let Some(chars) = buffer {
+                let rects = layout_roles::source_line_rects(index, page, chars);
+                Arc::make_mut(&mut cache.rects)
+                    .extend(rects.into_iter().map(|(line, rect)| ((index, line), rect)));
+                cache.pages.insert(index, Arc::downgrade(chars));
+            }
         }
-        self.review_source_geometry
-            .as_ref()
-            .map(|geometry| Arc::clone(&geometry.rects))
+        Some(Arc::clone(&cache.rects))
     }
 
     /// Rebuild the per-document Review caches when the ready document changes.
@@ -8363,42 +8368,25 @@ impl PdfEditorApp {
         if self.review_derived.is_for(document) {
             return;
         }
+        self.install_review_indexes(document, review_source::Indexes::new(document));
+    }
+
+    fn install_review_indexes(
+        &mut self,
+        document: &Arc<LiquidDocument>,
+        mut indexes: review_source::Indexes,
+    ) {
         if self.tts_controller.follow_epoch == Some(self.document_epoch)
             && self.tts_controller.follow_view == Some(self.view_mode)
             && !self.speech_follow_matches_current()
         {
             self.clear_speech_follow();
         }
-        self.liquid_footnote_index = build_liquid_footnote_index(&document.blocks);
-        self.review_references = review_references::ReferenceIndex::new(document);
         self.pending_reference_note = None;
-        self.review_derived = ReviewDerivedCache {
-            key: Some(Arc::downgrade(document)),
-            hidden_contents: Arc::new(review_hidden_display_mask(&document.blocks)),
-            outline: Arc::new(liquid_outline_items(&document.blocks)),
-            feedback_ids: Arc::new(
-                document
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, block)| {
-                        liquid_feedback_id(&document.source_signature, index, block)
-                    })
-                    .collect(),
-            ),
-            note_indices: Arc::new(
-                document
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, block)| {
-                        is_review_note_display_block(block).then_some(index)
-                    })
-                    .collect(),
-            ),
-            needs_ocr: liquid_document_needs_ocr(document),
-            low_confidence: liquid_reflow_low_confidence(document),
-        };
+        self.liquid_footnote_index = indexes.footnotes;
+        self.review_references = indexes.references;
+        indexes.derived.key = Some(Arc::downgrade(document));
+        self.review_derived = indexes.derived;
     }
 
     /// #29: render a normally-hidden "furniture" block (header/footer/TOC/noise/table) as a
@@ -8522,37 +8510,6 @@ impl PdfEditorApp {
             DocumentViewMode::Liquid | DocumentViewMode::LiquidMode2
         ) {
             return;
-        }
-
-        if self.review_feedback_prompt_visible {
-            let mut dismiss = false;
-            let mut open_dialog = false;
-            egui::Area::new(egui::Id::new("review_feedback_prompt"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -104.0))
-                .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Unhappy with the review?");
-                            if ui
-                                .link("Send it to our servers for future updates")
-                                .clicked()
-                            {
-                                open_dialog = true;
-                            }
-                            if ui.small_button("x").on_hover_text("Dismiss").clicked() {
-                                dismiss = true;
-                            }
-                        });
-                    });
-                });
-            if dismiss {
-                self.review_feedback_prompt_visible = false;
-            }
-            if open_dialog {
-                self.review_feedback_prompt_visible = false;
-                self.review_feedback_dialog_open = true;
-            }
         }
 
         if self.review_feedback_dialog_open {
@@ -8909,7 +8866,8 @@ impl PdfEditorApp {
         let display = if canonical {
             liquid_outline_canonical_name(text).to_ascii_uppercase()
         } else {
-            text.to_owned()
+            // The body font lacks U+2217, a common author-note marker.
+            text.replace('∗', "*")
         };
         if part {
             ui.add_space(36.0);
@@ -8962,7 +8920,12 @@ impl PdfEditorApp {
 
     /// Returns footnote-marker hit rects (screen space) so the caller can drive
     /// tap-to-view popovers; empty for blocks with no clickable markers.
-    fn draw_liquid_block(&self, ui: &mut egui::Ui, block: &LiquidBlock) -> Vec<(Rect, u16)> {
+    fn draw_liquid_block(
+        &self,
+        ui: &mut egui::Ui,
+        block: &LiquidBlock,
+        continued_abstract: bool,
+    ) -> Vec<(Rect, u16)> {
         let s = self.liquid_text_scale; // scale factor for all body text in Liquid view
         let ink = self.liquid_ink_color();
         let muted = self.liquid_muted_color();
@@ -9058,15 +9021,27 @@ impl PdfEditorApp {
                     ui.add_space(14.0);
                     ui.separator();
                     ui.add_space(10.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&block.text)
-                                .size(17.0 * s)
-                                .italics()
-                                .color(self.liquid_ink_color()),
-                        )
-                        .wrap(),
-                    );
+                    if block.text.contains(crate::layout_roles::CALLOUT_START) {
+                        ui.vertical(|ui| {
+                            marker_hits.extend(self.draw_liquid_paragraph(
+                                ui,
+                                &block.text,
+                                17.0 * s,
+                                ink,
+                                false,
+                            ));
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&block.text)
+                                    .size(17.0 * s)
+                                    .italics()
+                                    .color(self.liquid_ink_color()),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
                 ui.add_space(6.0);
             }
@@ -9108,7 +9083,7 @@ impl PdfEditorApp {
             LiquidBlockRole::Abstract => {
                 self.draw_liquid_callout_block(
                     ui,
-                    "Abstract",
+                    if continued_abstract { "" } else { "Abstract" },
                     &block.text,
                     Color32::from_rgb(50, 80, 130),
                     Color32::from_rgb(240, 244, 250),
@@ -9277,13 +9252,15 @@ impl PdfEditorApp {
             .corner_radius(6)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(label)
-                        .size(12.0 * self.liquid_text_scale)
-                        .strong()
-                        .color(label_color),
-                );
-                ui.add_space(3.0);
+                if !label.is_empty() {
+                    ui.label(
+                        RichText::new(label)
+                            .size(12.0 * self.liquid_text_scale)
+                            .strong()
+                            .color(label_color),
+                    );
+                    ui.add_space(3.0);
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(body_text)
@@ -9531,7 +9508,6 @@ impl PdfEditorApp {
                 .clicked()
             {
                 self.review_feedback_dialog_open = true;
-                self.review_feedback_prompt_visible = false;
             }
             ui.add_space(12.0);
             let footnotes_label = if self.liquid_hide_footnotes {
@@ -9611,7 +9587,7 @@ impl PdfEditorApp {
             entry.expected_role = expected_role;
             entry.original_role = block.role;
             entry.block_text = block.text.clone();
-            entry.source_lines = liquid_block_source_lines(liquid_document, block_index);
+            entry.source_lines = liquid_block_source_lines(liquid_document, block_index).to_vec();
             entry.updated_at = now;
             entry.submitted_at = None;
         } else {
@@ -9624,7 +9600,7 @@ impl PdfEditorApp {
                 original_role: block.role,
                 expected_role,
                 block_text: block.text.clone(),
-                source_lines: liquid_block_source_lines(liquid_document, block_index),
+                source_lines: liquid_block_source_lines(liquid_document, block_index).to_vec(),
                 note: String::new(),
                 created_at: now.clone(),
                 updated_at: now,
@@ -9677,7 +9653,7 @@ impl PdfEditorApp {
             return;
         };
         let ts = comment_timestamp();
-        match append_reader_corrections(document, &source_lines, gold_role, action, &ts) {
+        match append_reader_corrections(document, source_lines, gold_role, action, &ts) {
             Ok(count) => {
                 self.status = format!("Correction logged ({action}, {count} line(s)).");
             }
@@ -9764,6 +9740,18 @@ impl PdfEditorApp {
                     return;
                 }
 
+                // CentralPanel sets its minimum size to the whole available
+                // area. Use a child with the reader's actual scroll extent.
+                let mut reader;
+                let ui =
+                    if self.view_mode == DocumentViewMode::LiquidMode2 && self.sbs_mode.is_none() {
+                        let viewport = self.review_viewport(ui.max_rect());
+                        reader = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
+                        reader.set_clip_rect(ui.clip_rect().intersect(viewport));
+                        &mut reader
+                    } else {
+                        ui
+                    };
                 if self.fit_width_on_first_draw && self.sbs_mode.is_none() {
                     self.fit_width_on_first_draw = false;
                     if let Some(page) = self
@@ -12968,6 +12956,8 @@ impl eframe::App for PdfEditorApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         crate::diagnostics::event("shutdown_begin");
+        self.review_jobs.clear();
+        self.journal = journal::JournalWriter::default();
         self.stop_liquid_tts();
         crate::diagnostics::event("shutdown_tts_stopped");
         crate::native_process::shutdown();
@@ -13019,6 +13009,7 @@ impl eframe::App for PdfEditorApp {
         self.poll_settings_credentials(ctx);
         self.poll_document_links(ctx);
         self.start_due_annotation_saves(ctx);
+        self.finish_source_highlight();
         self.finish_pending_select_all_text(ctx);
         if !self.selection_state.pending_select_all
             && let Some(selection) = self.selection_state.text
@@ -14262,12 +14253,12 @@ fn liquid_feedback_id(source_signature: &str, block_index: usize, block: &Liquid
 fn liquid_block_source_lines(
     document: &LiquidDocument,
     block_index: usize,
-) -> Vec<LiquidSourceLineRef> {
+) -> &[LiquidSourceLineRef] {
     document
         .block_source_lines
         .iter()
         .find(|sources| sources.block_index == block_index)
-        .map(|sources| sources.lines.clone())
+        .map(|sources| sources.lines.as_slice())
         .unwrap_or_default()
 }
 
@@ -15057,8 +15048,15 @@ fn push_liquid_copy_part(parts: &mut Vec<String>, text: &str) {
     parts.push(text.to_owned());
 }
 
+#[cfg(any(feature = "devtools", test))]
 pub(crate) fn liquid_outline_items(blocks: &[LiquidBlock]) -> Vec<LiquidOutlineItem> {
-    let hidden_contents = review_hidden_display_mask(blocks);
+    liquid_outline_with_mask(blocks, &review_hidden_display_mask(blocks))
+}
+
+fn liquid_outline_with_mask(
+    blocks: &[LiquidBlock],
+    hidden_contents: &[bool],
+) -> Vec<LiquidOutlineItem> {
     let mut outline = Vec::new();
     let has_explicit_abstract = blocks
         .iter()
@@ -15149,6 +15147,9 @@ pub(crate) fn liquid_outline_items(blocks: &[LiquidBlock]) -> Vec<LiquidOutlineI
             continue;
         }
         if block.role == LiquidBlockRole::Abstract {
+            if index > 0 && blocks[index - 1].role == LiquidBlockRole::Abstract {
+                continue;
+            }
             outline.push(LiquidOutlineItem {
                 block_index: index,
                 level: 1,
@@ -15204,7 +15205,7 @@ pub(crate) fn liquid_outline_items(blocks: &[LiquidBlock]) -> Vec<LiquidOutlineI
             break;
         }
     }
-    if let Some(from_contents) = liquid_outline_items_from_contents(blocks, &hidden_contents) {
+    if let Some(from_contents) = liquid_outline_items_from_contents(blocks, hidden_contents) {
         outline = merge_liquid_outline_items(from_contents, outline);
     }
     outline
@@ -16299,11 +16300,11 @@ mod app_tests {
         };
         app.settings.reduce_motion = false;
         app.review_reveal = Some(playing());
-        frame(&mut app, 1.0, vec![]);
+        frame(&mut app, 0.1, vec![]);
         assert!(app.review_reveal.is_some());
         frame(
             &mut app,
-            1.1,
+            0.2,
             vec![egui::Event::Key {
                 key: egui::Key::Space,
                 physical_key: None,
@@ -16319,7 +16320,7 @@ mod app_tests {
 
         app.review_reveal = Some(playing());
         app.settings.reduce_motion = true;
-        frame(&mut app, 1.2, vec![]);
+        frame(&mut app, 0.3, vec![]);
         assert!(
             app.review_reveal.is_none(),
             "Reduce motion should end an active reveal"
@@ -16376,7 +16377,7 @@ mod app_tests {
     #[test]
     fn highlighted_document_reaches_idle() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
-        app.document.as_mut().unwrap().text_chars[0] = Some(Vec::new());
+        app.document.as_mut().unwrap().text_chars[0] = Some(Vec::new().into());
         app.settings.sidebar_in_pdf = false;
         app.annotations.push(EditorAnnotation {
             page_index: 0,
@@ -16455,7 +16456,10 @@ mod app_tests {
         document.pages = vec![PageInfo::new(612.0, 792.0), PageInfo::new(612.0, 792.0)];
         document.native_text = vec!["tail".to_owned(), "head".to_owned()];
         document.native_text_loaded = vec![true, true];
-        document.text_chars = vec![Some(chars("tail", 30.0)), Some(chars("head", 742.0))];
+        document.text_chars = vec![
+            Some(chars("tail", 30.0).into()),
+            Some(chars("head", 742.0).into()),
+        ];
         document.links = vec![Vec::new(), Vec::new()];
         app.zoom = 0.4;
         app.target_zoom = 0.4;
@@ -16571,7 +16575,7 @@ mod app_tests {
         let document = app.document.as_mut().unwrap();
         document.page_count = 3;
         document.native_text_loaded = vec![true, true, false];
-        document.text_chars = vec![Some(Vec::new()), None, Some(Vec::new())];
+        document.text_chars = vec![Some(Vec::new().into()), None, Some(Vec::new().into())];
         assert_eq!(app.review_text_preparation_progress(), Some((1, 3)));
         app.document.as_mut().unwrap().page_count = 0;
         assert_eq!(app.review_text_preparation_progress(), None);
@@ -16792,13 +16796,16 @@ mod app_tests {
             )],
             native_text: vec!["already extracted".to_owned()],
             native_text_loaded: vec![true],
-            text_chars: vec![Some(vec![PageTextChar {
-                ch: 'A',
-                rect: Some(PdfRect::new(10.0, 20.0, 15.0, 30.0)),
-                font_size: Some(10.0),
-                bold: false,
-                italic: false,
-            }])],
+            text_chars: vec![Some(
+                vec![PageTextChar {
+                    ch: 'A',
+                    rect: Some(PdfRect::new(10.0, 20.0, 15.0, 30.0)),
+                    font_size: Some(10.0),
+                    bold: false,
+                    italic: false,
+                }]
+                .into(),
+            )],
             links: vec![Vec::new()],
             links_loaded: false,
             optimized,

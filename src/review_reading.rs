@@ -199,6 +199,38 @@ pub fn review_hidden_display_mask(blocks: &[LiquidBlock]) -> Vec<bool> {
             }
         }
     }
+    // A cover can repeat the byline before the actual article. Only hide
+    // the unstarred duplicate when a contents block separates the two.
+    for (index, block) in blocks.iter().take(12).enumerate() {
+        if block.role != LiquidBlockRole::Heading || !block.text.trim_end().ends_with(['∗', '*'])
+        {
+            continue;
+        }
+        let byline = normalize_review_title_key(&block.text);
+        if !(2..=10).contains(&byline.split_whitespace().count()) {
+            continue;
+        }
+        let mut contents = false;
+        for previous in (0..index).rev() {
+            let other = &blocks[previous];
+            if is_review_table_of_contents_text(&other.text) {
+                contents = true;
+            } else if other.role == LiquidBlockRole::Heading {
+                if contents
+                    && !other.text.trim_end().ends_with(['∗', '*'])
+                    && normalize_review_title_key(&other.text) == byline
+                {
+                    mask[previous] = true;
+                }
+                break;
+            } else if !matches!(
+                other.role,
+                LiquidBlockRole::Noise | LiquidBlockRole::Header | LiquidBlockRole::Footer
+            ) {
+                break;
+            }
+        }
+    }
     mask
 }
 
@@ -744,6 +776,21 @@ fn normalize_review_title_key(text: &str) -> String {
 /// Split a fused law-review note block (`24 See … 25 See … 26 This …`)
 /// into one entry per note number so the rail and popovers stay sequential.
 pub fn split_fused_review_notes(text: &str) -> Vec<(String, String)> {
+    let mut notes = split_note_parts(text);
+    // Citation volumes can be mistaken for raised callouts. Preserve the
+    // actual digits and remove only the private display delimiters.
+    for (_, body) in &mut notes {
+        body.retain(|ch| {
+            !matches!(
+                ch,
+                crate::layout_roles::CALLOUT_START | crate::layout_roles::CALLOUT_END
+            )
+        });
+    }
+    notes
+}
+
+fn split_note_parts(text: &str) -> Vec<(String, String)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1575,6 +1622,29 @@ mod tests {
             text: text.to_owned(),
             label: None,
         }
+    }
+
+    #[test]
+    fn byline_is_deduplicated_only_across_front_matter() {
+        let mut blocks = vec![
+            block(LiquidBlockRole::Heading, "Lee Smith"),
+            block(
+                LiquidBlockRole::Noise,
+                "CONTENTS Introduction ............. 1",
+            ),
+            block(LiquidBlockRole::Heading, "Lee Smith∗"),
+        ];
+        let mask = review_hidden_display_mask(&blocks);
+        assert!(mask[0] && !mask[2]);
+        blocks[1] = block(LiquidBlockRole::Paragraph, "An unrelated section.");
+        assert!(!review_hidden_display_mask(&blocks)[0]);
+    }
+
+    #[test]
+    fn volume_number_in_note_is_readable_without_internal_delimiters() {
+        let notes =
+            split_fused_review_notes("3 See A. Doe, Example, \u{e000}66\u{e001} L. REV. 54.");
+        assert_eq!(notes[0].1, "See A. Doe, Example, 66 L. REV. 54.");
     }
 
     #[test]

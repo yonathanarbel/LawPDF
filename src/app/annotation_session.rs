@@ -1,5 +1,5 @@
 use super::*;
-use crate::document_store::{DocumentStore, FileRevision};
+use crate::document_store::FileRevision;
 
 /// Per-document editing state survives tab switches without borrowing native
 /// PDF handles. Every command, including undo/redo, uses the same journal.
@@ -161,7 +161,9 @@ impl PdfEditorApp {
             return Err("Resolve the earlier recovered edits before editing this PDF.".to_owned());
         }
         session.record(&self.annotations);
-        let result = DocumentStore::new()?.journal(
+        let result = self.journal.submit(
+            &self.repaint_context,
+            self.document_epoch,
             &document.path,
             &session.revision,
             generation,

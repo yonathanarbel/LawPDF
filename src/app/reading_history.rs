@@ -453,7 +453,7 @@ mod tests {
         doc.pages = vec![PageInfo::new(612.0, 792.0); 3];
         doc.native_text = vec!["one".into(), "two".into(), "three".into()];
         doc.native_text_loaded = vec![true; 3];
-        doc.text_chars = vec![Some(Vec::new()); 3];
+        doc.text_chars = vec![Some(Vec::new().into()); 3];
         doc.links = vec![Vec::new(); 3];
         let path = doc.path.to_string_lossy().into_owned();
         app.settings.sidebar_in_pdf = false;

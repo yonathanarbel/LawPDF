@@ -334,7 +334,7 @@ pub fn spawn_local_ocr_save_job(
     });
 }
 
-pub fn load_ocr_cache(path: &Path, page_count: usize) -> Option<Vec<OcrPageState>> {
+fn load_legacy_cache(path: &Path, page_count: usize) -> Option<Vec<OcrPageState>> {
     let cache_path = ocr_cache_path(path)?;
     let bytes = std::fs::read(cache_path).ok()?;
     let cache = serde_json::from_slice::<OcrCache>(&bytes).ok()?;
@@ -357,27 +357,8 @@ pub fn load_ocr_cache(path: &Path, page_count: usize) -> Option<Vec<OcrPageState
     )
 }
 
-pub fn save_ocr_cache(path: &Path, states: &[OcrPageState]) -> Result<(), String> {
-    let cache_path =
-        ocr_cache_path(path).ok_or_else(|| "Could not find OCR cache directory.".to_owned())?;
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not create OCR cache: {error}"))?;
-    }
-
-    let pages = states
-        .iter()
-        .map(|state| state.text().map(str::to_owned))
-        .collect::<Vec<_>>();
-    let cache = OcrCache {
-        schema_version: OCR_CACHE_SCHEMA_VERSION,
-        page_count: states.len(),
-        pages,
-    };
-    let bytes = serde_json::to_vec_pretty(&cache)
-        .map_err(|error| format!("Could not encode OCR cache: {error}"))?;
-    std::fs::write(cache_path, bytes).map_err(|error| format!("Could not save OCR cache: {error}"))
-}
+mod cache;
+pub use cache::{cached_events, load_ocr_cache};
 
 pub fn ocr_page_with_engine(
     engine: &PdfEngine,

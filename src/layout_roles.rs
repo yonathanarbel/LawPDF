@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::liquid::{DeepLiquidSourceLine, LiquidBlockRole, LiquidLayoutHint, LiquidSourceLineRef};
@@ -63,6 +64,8 @@ pub fn extraction_version() -> &'static str {
 
 #[derive(Debug, Clone)]
 struct LayoutLine {
+    /// Filled only after enrichment and released after this page is scored.
+    feature_hashes: OnceLock<Box<[u64]>>,
     text: String,
     page_index: usize,
     page_width: f32,
@@ -175,14 +178,14 @@ pub const CALLOUT_END: char = '\u{E001}';
 
 pub fn layout_hints_for_pages(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
 ) -> Vec<LiquidLayoutHint> {
     layout_hints_and_source_lines_for_pages(pages, text_chars).0
 }
 
 pub fn deep_source_lines_for_pages(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
 ) -> Vec<DeepLiquidSourceLine> {
     deep_source_lines_for_pages_with_extraction_report(pages, text_chars).0
 }
@@ -194,7 +197,7 @@ pub fn deep_source_lines_for_pages(
 /// is not silently discarded in favor of a sparse or corrupt PDF text layer.
 pub fn deep_source_lines_for_pages_with_text_overrides(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
     selected_pages: &[String],
     use_selected_text: &[bool],
 ) -> Vec<DeepLiquidSourceLine> {
@@ -209,7 +212,7 @@ pub fn deep_source_lines_for_pages_with_text_overrides(
 
 pub fn deep_source_lines_for_pages_with_extraction_report(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
 ) -> (Vec<DeepLiquidSourceLine>, ExtractionReport) {
     deep_source_lines_for_pages_with_extraction_report_and_text_overrides(
         pages,
@@ -221,7 +224,7 @@ pub fn deep_source_lines_for_pages_with_extraction_report(
 
 pub fn deep_source_lines_for_pages_with_extraction_report_and_text_overrides(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
     selected_pages: &[String],
     use_selected_text: &[bool],
 ) -> (Vec<DeepLiquidSourceLine>, ExtractionReport) {
@@ -254,7 +257,7 @@ pub fn deep_source_lines_for_pages_with_extraction_report_and_text_overrides(
     }
 
     enrich_line_features(pages, &page_ranges, &mut all_lines, &all_heights);
-    let hints = hints_for_enriched_lines(pages, &page_ranges, &all_lines);
+    let hints = hints_for_enriched_lines(pages, &page_ranges, &mut all_lines);
     let source_lines = all_lines
         .iter()
         .map(|line| {
@@ -787,7 +790,7 @@ fn clamp_interval_keep_extent(start: f32, end: f32, limit: f32) -> (f32, f32) {
 
 pub fn layout_hints_and_source_lines_for_pages(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
 ) -> (Vec<LiquidLayoutHint>, Vec<LiquidSourceLineRef>) {
     let mut all_lines = Vec::new();
     let mut page_ranges = Vec::new();
@@ -806,7 +809,7 @@ pub fn layout_hints_and_source_lines_for_pages(
 
     enrich_line_features(pages, &page_ranges, &mut all_lines, &all_heights);
 
-    let hints = hints_for_enriched_lines(pages, &page_ranges, &all_lines);
+    let hints = hints_for_enriched_lines(pages, &page_ranges, &mut all_lines);
     let source_lines = all_lines
         .iter()
         .filter_map(|line| {
@@ -823,46 +826,104 @@ pub fn layout_hints_and_source_lines_for_pages(
     (hints.into_hints(), source_lines)
 }
 
+// One pool across documents, with capacity left for the reader and PDF workers.
+fn layout_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().ok()?.get();
+        if cores < 3 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores - 1).min(4))
+            .thread_name(|i| format!("lawpdf-layout-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn hints_for_enriched_lines(
     pages: &[PageInfo],
     page_ranges: &[std::ops::Range<usize>],
-    all_lines: &[LayoutLine],
+    all_lines: &mut [LayoutLine],
 ) -> LayoutHintTable {
     let mut hints = LayoutHintTable::default();
-    for (page_index, page) in pages.iter().enumerate() {
-        let lines = page_ranges
-            .get(page_index)
-            .map(|range| &all_lines[range.clone()])
-            .unwrap_or(&[]);
-        extend_repository_cover_hints(&mut hints, lines);
-        extend_page_contents_noise_hints(&mut hints, lines);
-        if let Some(model) = layout_role_model() {
-            extend_model_hints(&mut hints, page, lines, model);
+    // Bound the lifetime of the hash buffers, even for book-length documents.
+    for start in (0..pages.len()).step_by(32) {
+        let end = (start + 32).min(pages.len());
+        let score = |i: usize| {
+            let mut local = LayoutHintTable::default();
+            independent_page_hints(&mut local, &pages[i], &all_lines[page_ranges[i].clone()]);
+            local.into_hints()
+        };
+        let scored: Vec<_> = match layout_pool() {
+            Some(pool) if end > start + 1 => {
+                pool.install(|| (start..end).into_par_iter().map(score).collect())
+            }
+            _ => (start..end).map(score).collect(),
+        };
+        // Footnote decoding consults earlier hints. Merge in source order,
+        // including the original tie-breaking for repeated text.
+        for (range, page_hints) in page_ranges[start..end].iter().zip(scored) {
+            for hint in page_hints {
+                hints.push_unique(&hint.text, hint.role);
+            }
+            let lines = &mut all_lines[range.clone()];
+            extend_decoded_footnote_run_hints(&mut hints, lines);
+            for line in lines {
+                line.feature_hashes.take();
+            }
         }
-        if let Some(model) = liquid_core_role_model() {
-            extend_liquid_core_model_hints(&mut hints, page, lines, model);
-        }
-        if let Some(model) = body_role_model() {
-            extend_body_specialist_hints(&mut hints, lines, model);
-        }
-        if let Some(model) = heading_role_model() {
-            extend_heading_specialist_hints(&mut hints, lines, model);
-        }
-        if let Some(model) = header_footer_role_model() {
-            extend_header_footer_specialist_hints(&mut hints, page, lines, model);
-        }
-        if let Some(model) = footnote_role_model() {
-            extend_footnote_specialist_hints(&mut hints, lines, model);
-        }
-        extend_heuristic_footnote_hints(&mut hints, page, lines);
-        extend_decoded_footnote_run_hints(&mut hints, lines);
     }
     hints
 }
 
+fn independent_page_hints(hints: &mut LayoutHintTable, page: &PageInfo, lines: &[LayoutLine]) {
+    extend_repository_cover_hints(hints, lines);
+    extend_page_contents_noise_hints(hints, lines);
+    if let Some(model) = layout_role_model() {
+        extend_model_hints(hints, page, lines, model);
+    }
+    if let Some(model) = liquid_core_role_model() {
+        extend_liquid_core_model_hints(hints, page, lines, model);
+    }
+    if let Some(model) = body_role_model() {
+        extend_body_specialist_hints(hints, lines, model);
+    }
+    if let Some(model) = heading_role_model() {
+        extend_heading_specialist_hints(hints, lines, model);
+    }
+    if let Some(model) = header_footer_role_model() {
+        extend_header_footer_specialist_hints(hints, page, lines, model);
+    }
+    if let Some(model) = footnote_role_model() {
+        extend_footnote_specialist_hints(hints, lines, model);
+    }
+    extend_heuristic_footnote_hints(hints, page, lines);
+}
+
+/// Provenance only needs normalized native line boxes. Never run classifiers or
+/// use synthetic OCR geometry for a jump into the original PDF.
+pub fn source_line_rects(
+    page_index: usize,
+    page: &PageInfo,
+    chars: &[PageTextChar],
+) -> HashMap<usize, PdfRect> {
+    let mut lines = extract_lines(page_index, page, chars);
+    normalize_lines_to_page_coordinates(page, &mut lines);
+    let mut rects = HashMap::with_capacity(lines.len());
+    for line in lines {
+        rects
+            .entry(line.line_index)
+            .or_insert_with(|| PdfRect::new(line.left, line.bottom, line.right, line.top));
+    }
+    rects
+}
+
 pub fn source_pages_from_text_chars(
     pages: &[PageInfo],
-    text_chars: &[Option<Vec<PageTextChar>>],
+    text_chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
 ) -> Vec<Option<String>> {
     pages
         .iter()
@@ -1341,6 +1402,7 @@ impl LineBuilder {
             .unwrap_or(self.right);
         let style_count = self.font_size_count.max(self.rect_count).max(1);
         let line = LayoutLine {
+            feature_hashes: OnceLock::new(),
             text,
             page_index: 0,
             page_width: page.width,
@@ -3108,9 +3170,13 @@ fn extend_heading_specialist_hints(
         if !heading_specialist_line_can_be_heading(line) {
             continue;
         }
-        let mut tokens = feature_tokens(line);
-        tokens.extend(heading_specialist_stack_tokens(line));
-        if model.predict_from_tokens(tokens) == Some("heading") {
+        let stack = heading_specialist_stack_tokens(line);
+        let hashes = line
+            .hashes()
+            .iter()
+            .copied()
+            .chain(stack.iter().map(|token| stable_hash(token)));
+        if model.score_hashes(hashes, &[]).map(|s| s.0) == Some("heading") {
             push_unique_hint(hints, &line.text, LiquidBlockRole::Heading);
         }
     }
@@ -3126,7 +3192,7 @@ fn extend_header_footer_specialist_hints(
         if !header_footer_specialist_line_can_be_header_footer(line) {
             continue;
         }
-        if model.predict_header_footer_specialist(line) == Some("header_footer") {
+        if model.predict(line) == Some("header_footer") {
             let role = if y_from_top(page, line) / page.height.max(1.0) <= 0.50 {
                 LiquidBlockRole::Header
             } else {
@@ -6020,43 +6086,37 @@ struct LayoutRoleModel {
     log_likelihood: Vec<Vec<f64>>,
 }
 
+impl LayoutLine {
+    fn hashes(&self) -> &[u64] {
+        self.feature_hashes.get_or_init(|| {
+            feature_tokens(self)
+                .iter()
+                .map(|token| stable_hash(token))
+                .collect()
+        })
+    }
+}
+
 impl LayoutRoleModel {
     fn predict(&self, line: &LayoutLine) -> Option<&str> {
-        self.predict_from_tokens(feature_tokens(line))
+        self.score(line).map(|s| s.0)
     }
 
     fn predict_footnote_specialist(&self, line: &LayoutLine) -> Option<&str> {
-        self.predict_from_tokens_with_bias(
-            footnote_specialist_feature_tokens(line),
+        self.score_hashes(
+            line.hashes().iter().copied(),
             &[("footnote", FOOTNOTE_SPECIALIST_RUNTIME_BIAS)],
         )
-    }
-
-    fn predict_header_footer_specialist(&self, line: &LayoutLine) -> Option<&str> {
-        self.predict_from_tokens(header_footer_specialist_feature_tokens(line))
-    }
-
-    fn predict_from_tokens(&self, tokens: Vec<String>) -> Option<&str> {
-        self.score_from_tokens_with_bias(tokens, &[])
-            .map(|(role, _)| role)
-    }
-
-    fn predict_from_tokens_with_bias(
-        &self,
-        tokens: Vec<String>,
-        role_biases: &[(&str, f64)],
-    ) -> Option<&str> {
-        self.score_from_tokens_with_bias(tokens, role_biases)
-            .map(|(role, _)| role)
+        .map(|s| s.0)
     }
 
     fn score(&self, line: &LayoutLine) -> Option<(&str, f64)> {
-        self.score_from_tokens_with_bias(feature_tokens(line), &[])
+        self.score_hashes(line.hashes().iter().copied(), &[])
     }
 
-    fn score_from_tokens_with_bias(
+    fn score_hashes(
         &self,
-        tokens: Vec<String>,
+        hashes: impl Iterator<Item = u64>,
         role_biases: &[(&str, f64)],
     ) -> Option<(&str, f64)> {
         if self.roles.is_empty()
@@ -6075,8 +6135,8 @@ impl LayoutRoleModel {
                 *score += *bias;
             }
         }
-        for token in tokens {
-            let index = (stable_hash(&token) as usize) % self.feature_dim;
+        for hash in hashes {
+            let index = (hash as usize) % self.feature_dim;
             for (role_index, score) in scores.iter_mut().enumerate() {
                 let value = self
                     .log_likelihood
@@ -7455,11 +7515,8 @@ fn compact_lexical_ngram_text(text: &str) -> String {
     output.trim_matches('_').to_owned()
 }
 
+#[cfg(test)]
 fn footnote_specialist_feature_tokens(line: &LayoutLine) -> Vec<String> {
-    feature_tokens(line)
-}
-
-fn header_footer_specialist_feature_tokens(line: &LayoutLine) -> Vec<String> {
     feature_tokens(line)
 }
 
@@ -8731,7 +8788,7 @@ mod tests {
 
         let lines = deep_source_lines_for_pages_with_text_overrides(
             &[page.clone()],
-            &[None],
+            &[None::<Vec<PageTextChar>>],
             &selected,
             &[true],
         );
@@ -14091,6 +14148,7 @@ mod tests {
         text: &str,
     ) -> LayoutLine {
         LayoutLine {
+            feature_hashes: OnceLock::new(),
             text: text.to_owned(),
             page_index,
             page_width: 612.0,

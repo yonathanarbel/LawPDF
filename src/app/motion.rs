@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const SURFACE_SECONDS: f32 = 0.18;
 pub(super) const PAGING_SECONDS: f32 = 0.14;
-pub(super) const REVEAL_SECONDS: f64 = 3.2;
+pub(super) const REVEAL_SECONDS: f64 = 0.8;
 pub(super) const PAGE_ARRIVAL: Duration = Duration::from_millis(120);
 pub(super) const SAVE_CONFIRMATION: Duration = Duration::from_millis(300);
 pub(super) const JUMP_SECONDS: f32 = 0.25;

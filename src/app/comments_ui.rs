@@ -85,7 +85,7 @@ impl CommentCache {
     fn refresh_geometry_readiness(
         &mut self,
         document: &Arc<LiquidDocument>,
-        chars: &[Option<Vec<PageTextChar>>],
+        chars: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
     ) {
         let document_key = Arc::as_ptr(document) as usize;
         if self
@@ -801,8 +801,8 @@ mod tests {
             })),
             ..Default::default()
         };
-        cache.refresh_geometry_readiness(&document, &[None]);
-        cache.refresh_geometry_readiness(&document, &[None]);
+        cache.refresh_geometry_readiness(&document, &[None::<Vec<PageTextChar>>]);
+        cache.refresh_geometry_readiness(&document, &[None::<Vec<PageTextChar>>]);
         assert_eq!(cache.geometry_serial, 0);
         cache.refresh_geometry_readiness(&document, &[Some(Vec::new())]);
         assert_eq!(cache.geometry_serial, 1);

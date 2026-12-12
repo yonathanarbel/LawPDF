@@ -368,7 +368,7 @@ impl PdfEditorApp {
         {
             return None;
         }
-        let geometry = self.review_source_geometry_for_current_document()?;
+        let geometry = self.review_source_geometry_for_pages([page])?;
         let document = self.document.as_ref()?;
         let chars = document.text_chars.get(page)?.as_ref()?;
         resolve_unlinked(&review, chars, &geometry, page, document.page_count, point)
@@ -747,13 +747,12 @@ mod tests {
         document.page_count = 4;
         document.pages = vec![crate::model::PageInfo::new(612.0, 792.0); 4];
         document.links = vec![vec![], vec![], vec![], vec![]];
-        document.text_chars = vec![Some(unlinked_characters(false)), None, None, None];
+        document.text_chars = vec![Some(unlinked_characters(false).into()), None, None, None];
         document.native_text = vec![String::new(); 4];
         document.native_text_loaded = vec![true; 4];
         app.liquid_mode2_state = LiquidState::Ready(Arc::new(unlinked_review(0)));
         app.review_source_geometry = Some(ReviewSourceGeometry {
-            document_epoch: app.document_epoch,
-            loaded_pages: 1,
+            pages: [(0, Arc::downgrade(document.text_chars[0].as_ref().unwrap()))].into(),
             rects: Arc::new(source_geometry(0)),
         });
         app.settings.sidebar_in_pdf = false;
@@ -853,7 +852,7 @@ mod tests {
     fn preview_waits_for_review_and_never_treats_external_links_as_notes() {
         let (mut app, _ctx, _worker) = annotation_saving::tests::fixture();
         app.document.as_mut().unwrap().text_chars[0] =
-            Some(vec![character('¹', 10.0), character('²', 15.0)]);
+            Some(vec![character('¹', 10.0), character('²', 15.0)].into());
         assert!(app.original_footnote_peek(0, &link()).is_none());
         let mut ready = review();
         ready.footnote_links[0].body_page_index = Some(0);
@@ -885,7 +884,7 @@ mod tests {
         document.pages = vec![crate::model::PageInfo::new(612.0, 792.0); 4];
         document.links = vec![vec![link()], vec![], vec![], vec![]];
         document.text_chars = vec![
-            Some(vec![character('¹', 10.0), character('²', 15.0)]),
+            Some(vec![character('¹', 10.0), character('²', 15.0)].into()),
             None,
             None,
             None,

@@ -2507,6 +2507,7 @@ dependencies = [
  "pdfium-render",
  "quick-xml",
  "raw-window-handle",
+ "rayon",
  "reqwest",
  "rfd",
  "schemars",

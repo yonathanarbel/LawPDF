@@ -577,7 +577,7 @@ mod tests {
         document.page_count = 2;
         document.native_text = vec!["453\nText".into(), "No folio".into()];
         document.native_text_loaded = vec![true, true];
-        document.text_chars = vec![Some(text_chars("Quoted text")), Some(vec![])];
+        document.text_chars = vec![Some(text_chars("Quoted text").into()), Some(vec![].into())];
         let comment = EditorAnnotation {
             page_index: 0,
             rect: PdfRect::new(20.0, 200.0, 40.0, 210.0),
@@ -680,7 +680,7 @@ mod tests {
         app.set_foreign_annotations_for_test(Vec::new());
         let document = app.document.as_mut().unwrap();
         document.native_text[0] = "453\nText".into();
-        document.text_chars[0] = Some(text_chars("Quoted text"));
+        document.text_chars[0] = Some(text_chars("Quoted text").into());
         app.annotations.push(mark(0, 700.0));
         let _ = ctx.run(Default::default(), |ctx| app.start_annotation_digest(ctx));
         app.annotation_digest_draft.as_mut().unwrap().details = details();
@@ -781,7 +781,7 @@ mod tests {
         let (mut app, _ctx, _worker) = annotation_saving::tests::fixture();
         let mut chars = text_chars("abc");
         chars[1].rect = Some(PdfRect::new(300.0, 688.0, 304.0, 700.0));
-        app.document.as_mut().unwrap().text_chars[0] = Some(chars);
+        app.document.as_mut().unwrap().text_chars[0] = Some(chars.into());
         assert!(marked_text(&mark(0, 700.0), app.document.as_ref().unwrap()).is_none());
     }
 
@@ -796,7 +796,7 @@ mod tests {
             rect.bottom -= 30.0;
         }
         chars.extend(second);
-        app.document.as_mut().unwrap().text_chars[0] = Some(chars);
+        app.document.as_mut().unwrap().text_chars[0] = Some(chars.into());
         app.set_foreign_annotations_for_test(vec![ForeignAnnotation {
             page_index: 0,
             rects: vec![
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn foreign_bounding_rectangle_does_not_guess_a_quotation() {
         let (mut app, _ctx, _worker) = annotation_saving::tests::fixture();
-        app.document.as_mut().unwrap().text_chars[0] = Some(text_chars("Unrelated text"));
+        app.document.as_mut().unwrap().text_chars[0] = Some(text_chars("Unrelated text").into());
         let mark = ForeignAnnotation {
             page_index: 0,
             rects: vec![PdfRect::new(49.0, 687.0, 150.0, 701.0)],

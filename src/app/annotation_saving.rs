@@ -46,7 +46,9 @@ impl PdfEditorApp {
         }
         self.annotation_save_generation += 1;
         let generation = self.annotation_save_generation;
-        crate::document_store::DocumentStore::new()?.journal(
+        self.journal.submit(
+            &self.repaint_context,
+            epoch,
             &path,
             &session.revision,
             generation,
@@ -90,6 +92,7 @@ impl PdfEditorApp {
         };
         self.annotation_save_generation += 1;
         if let Err(error) = self.journal_active_annotations(self.annotation_save_generation) {
+            self.pending_annotation_saves.remove(&path);
             self.push_error_notice(error);
             return;
         }
@@ -121,12 +124,15 @@ impl PdfEditorApp {
     }
 
     pub(super) fn start_due_annotation_saves(&mut self, ctx: &Context) {
+        self.poll_journal();
         let now = Instant::now();
         let paths = self
             .pending_annotation_saves
             .iter()
             .filter(|(path, save)| {
-                save.due_at <= now && !self.active_annotation_saves.contains_key(*path)
+                save.due_at <= now
+                    && !self.active_annotation_saves.contains_key(*path)
+                    && !self.journal.writing(save.document_epoch)
             })
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
@@ -171,7 +177,10 @@ impl PdfEditorApp {
         if let Some(next) = self
             .pending_annotation_saves
             .iter()
-            .filter(|(path, _)| !self.active_annotation_saves.contains_key(*path))
+            .filter(|(path, save)| {
+                !self.active_annotation_saves.contains_key(*path)
+                    && !self.journal.writing(save.document_epoch)
+            })
             .map(|(_, save)| save.due_at)
             .min()
         {
@@ -205,17 +214,18 @@ impl PdfEditorApp {
                     && let Some(session) = self.annotation_sessions.get_mut(&epoch)
                 {
                     session.revision = revision.clone();
+                    // Rebase even a still-queued edit onto the saved revision.
                     if let Some(pending) = self.pending_annotation_saves.get(&path)
-                        && let Err(error) =
-                            crate::document_store::DocumentStore::new().and_then(|store| {
-                                store.journal(
-                                    &path,
-                                    &revision,
-                                    pending.generation,
-                                    &pending.annotations,
-                                )
-                            })
+                        && let Err(error) = self.journal.submit(
+                            ctx,
+                            epoch,
+                            &path,
+                            &revision,
+                            pending.generation,
+                            &pending.annotations,
+                        )
                     {
+                        self.pending_annotation_saves.remove(&path);
                         self.push_error_notice(error);
                     }
                 }
@@ -363,6 +373,7 @@ pub(super) mod tests {
         ctx: &Context,
         rx: &Receiver<RenderRequest>,
     ) -> PendingAnnotationSave {
+        app.journal.wait(app.document_epoch).unwrap();
         for save in app.pending_annotation_saves.values_mut() {
             save.due_at = Instant::now();
         }
@@ -492,22 +503,25 @@ pub(super) mod tests {
     #[test]
     fn highlighting_text_queues_a_save_without_pressing_save() {
         let (mut app, ctx, rx) = fixture();
-        app.document.as_mut().unwrap().text_chars[0] = Some(vec![
-            crate::model::PageTextChar {
-                ch: 'A',
-                rect: Some(PdfRect::new(10.0, 20.0, 20.0, 32.0)),
-                font_size: Some(12.0),
-                bold: false,
-                italic: false,
-            },
-            crate::model::PageTextChar {
-                ch: 'B',
-                rect: Some(PdfRect::new(20.0, 20.0, 30.0, 32.0)),
-                font_size: Some(12.0),
-                bold: false,
-                italic: false,
-            },
-        ]);
+        app.document.as_mut().unwrap().text_chars[0] = Some(
+            vec![
+                crate::model::PageTextChar {
+                    ch: 'A',
+                    rect: Some(PdfRect::new(10.0, 20.0, 20.0, 32.0)),
+                    font_size: Some(12.0),
+                    bold: false,
+                    italic: false,
+                },
+                crate::model::PageTextChar {
+                    ch: 'B',
+                    rect: Some(PdfRect::new(20.0, 20.0, 30.0, 32.0)),
+                    font_size: Some(12.0),
+                    bold: false,
+                    italic: false,
+                },
+            ]
+            .into(),
+        );
         app.selection_state.text = Some(TextSelection::range(0, 0, 0, 1));
         app.mark_selection(MARKER_PRESETS[0]);
         assert!(app.annotations_dirty);
@@ -600,6 +614,8 @@ pub(super) mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| app.draw_notices(ctx));
+        app.journal.wait(7).unwrap();
+        app.start_due_annotation_saves(&ctx);
         match rx.try_recv().expect("retried autosave") {
             RenderRequest::AutosaveAnnotations {
                 document_epoch,
@@ -652,6 +668,7 @@ pub(super) mod tests {
         let (mut app, ctx, rx) = fixture();
         app.add_text_box_annotation(0, PdfRect::new(10.0, 20.0, 200.0, 60.0));
         app.close_tab(0, &ctx);
+        app.journal.wait(7).unwrap();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             app.draw_unsaved_close_prompt(ctx)
         });

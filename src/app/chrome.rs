@@ -1471,7 +1471,6 @@ impl PdfEditorApp {
                     .clicked()
                 {
                     self.review_feedback_dialog_open = true;
-                    self.review_feedback_prompt_visible = false;
                     ui.close();
                 }
                 let pending = self.pending_liquid_feedback_count();
@@ -1504,8 +1503,31 @@ impl PdfEditorApp {
                 self.shortcuts_open = true;
                 ui.close();
             }
-            ui.label(RichText::new(APP_VERSION_LABEL).size(12.0).color(self.app_palette().muted));
+            ui.label(
+                RichText::new(APP_VERSION_LABEL)
+                    .size(12.0)
+                    .color(self.app_palette().muted),
+            );
         });
+    }
+
+    /// Keep the default bar off the last lines of text. A reader who moved
+    /// the bar can continue using their chosen location and the full viewport.
+    pub(super) fn review_viewport(&self, mut area: Rect) -> Rect {
+        let moving = self.chrome.markup_bar_drag.is_some();
+        let moved = self
+            .settings
+            .markup_bar_offset
+            .is_some_and(|offset| offset != [0., 0.]);
+        let bar = self
+            .chrome
+            .markup_bar_size
+            .unwrap_or(MARKUP_BAR_DEFAULT_SIZE);
+        let reserve = bar.y + MARKUP_BAR_MARGIN + 6.;
+        if !moving && !moved && area.height() - reserve >= 120. {
+            area.max.y -= reserve;
+        }
+        area
     }
 
     /// Floating markup bar. Drag it by its grip; double-click the grip to send it home.
@@ -2135,7 +2157,8 @@ mod tests {
     fn clicking_a_color_marks_the_existing_selection_and_arms_the_tool() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
         app.settings.sidebar_in_pdf = false;
-        app.document.as_mut().unwrap().text_chars[0] = Some(marker_test_chars("Read", 700.0));
+        app.document.as_mut().unwrap().text_chars[0] =
+            Some(marker_test_chars("Read", 700.0).into());
         app.selection_state.text = Some(TextSelection::range(0, 0, 0, 3));
         app.active_tool = Tool::Select;
         let texture = ctx.load_texture(
@@ -2202,13 +2225,13 @@ mod tests {
         let document = app.document.as_mut().unwrap();
         document.page_count = 2;
         document.pages.push(PageInfo::new(612.0, 792.0));
-        document.text_chars = vec![Some(marker_test_chars("AB", 700.0)), None];
+        document.text_chars = vec![Some(marker_test_chars("AB", 700.0).into()), None];
         app.selection_state.text = Some(TextSelection::range(0, 0, 1, 1));
         app.choose_marker_preset(1);
         app.choose_marker_preset(3);
         assert!(app.annotations.is_empty());
         assert_eq!(app.selection_state.pending_mark.unwrap().label, "Blue");
-        app.document.as_mut().unwrap().text_chars[1] = Some(marker_test_chars("CD", 700.0));
+        app.document.as_mut().unwrap().text_chars[1] = Some(marker_test_chars("CD", 700.0).into());
         app.finish_pending_mark();
         assert_eq!(app.annotations.len(), 2);
         assert!(app.annotations.iter().all(|annotation| matches!(
@@ -2227,7 +2250,7 @@ mod tests {
         assert!(app.selection_state.pending_select_all);
         app.choose_marker_preset(1);
         assert_eq!(app.selection_state.pending_mark.unwrap().label, "Pink");
-        app.document.as_mut().unwrap().text_chars[0] = Some(marker_test_chars("AB", 700.0));
+        app.document.as_mut().unwrap().text_chars[0] = Some(marker_test_chars("AB", 700.0).into());
         app.finish_pending_select_all_text(&ctx);
         app.finish_pending_mark();
         assert_eq!(app.annotations.len(), 1);
@@ -2245,7 +2268,7 @@ mod tests {
         assert!(app.annotations.is_empty());
         app.choose_marker_preset(5);
         assert_eq!(app.active_tool, Tool::Select);
-        app.document.as_mut().unwrap().text_chars[0] = Some(marker_test_chars("AB", 700.0));
+        app.document.as_mut().unwrap().text_chars[0] = Some(marker_test_chars("AB", 700.0).into());
         app.selection_state.text = Some(TextSelection::range(0, 0, 0, 1));
         app.choose_marker_preset(5);
         assert!(matches!(

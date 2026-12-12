@@ -150,8 +150,17 @@ impl PdfEditorApp {
         else {
             return;
         };
+        // The destination is durable. Finish older writes before the source
+        // journal is discarded so a late completion cannot resurrect it.
+        let _ = self.journal.wait(task.epoch);
         self.pending_annotation_saves.remove(&task.source);
+        self.review_jobs.remove(&task.epoch);
         let tab = &mut self.tabs[index];
+        if !tab.liquid_mode2_complete {
+            tab.liquid_mode2_state = LiquidState::Idle;
+            tab.liquid_mode2_preview_spawned = false;
+            tab.liquid_mode2_full_spawned = false;
+        }
         let newer_edits = (tab.annotations != task.annotations).then(|| tab.annotations.clone());
         tab.document.path = destination.clone();
         tab.document.title = destination
@@ -168,6 +177,10 @@ impl PdfEditorApp {
         if self.active_tab == Some(index) {
             // Keep the viewport and selection in place when only the path changes.
             self.document = Some(self.tabs[index].document.clone());
+            if !self.liquid_mode2_complete {
+                self.liquid_mode2_state = LiquidState::Idle;
+                self.reset_liquid_mode2_jobs();
+            }
             self.annotations_dirty = self.tabs[index].annotations_dirty;
             self.status = self.tabs[index].status.clone();
             self.pending_page_renders.clear();
@@ -180,8 +193,11 @@ impl PdfEditorApp {
         // Input delivered in the frame that opened the panel may have changed
         // an annotation after the snapshot. Carry it to the chosen destination.
         if let Some(annotations) = newer_edits
-            && let Err(error) = self.queue_annotation_save(task.epoch, destination, annotations)
+            && let Err(error) = self
+                .queue_annotation_save(task.epoch, destination.clone(), annotations)
+                .and_then(|_| self.journal.wait(task.epoch))
         {
+            self.pending_annotation_saves.remove(&destination);
             self.push_error_notice(error);
             return; // Keep the original journal until the newer edits are protected.
         }
@@ -360,6 +376,7 @@ mod tests {
         );
         app.add_text_box_annotation(0, PdfRect::new(10.0, 80.0, 200.0, 100.0));
         app.save_current_annotations().unwrap();
+        app.journal.wait(app.document_epoch).unwrap();
         app.start_due_annotation_saves(&ctx);
         let RenderRequest::AutosaveAnnotations {
             path,
@@ -431,6 +448,7 @@ mod tests {
         let (mut app, ctx, _rx) = edited_fixture();
         let source = app.document.as_ref().unwrap().path.clone();
         app.save_current_annotations().unwrap();
+        app.journal.wait(app.document_epoch).unwrap();
         app.start_due_annotation_saves(&ctx);
         let directory = tempfile::tempdir().unwrap();
         let destination = directory

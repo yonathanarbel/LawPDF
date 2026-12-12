@@ -16,7 +16,7 @@ pub(super) struct SelectionState {
 }
 
 pub(super) fn selected_text(
-    pages: &[Option<Vec<PageTextChar>>],
+    pages: &[Option<impl std::ops::Deref<Target = [PageTextChar]>>],
     selection: TextSelection,
 ) -> Option<String> {
     let mut text = String::new();
@@ -259,7 +259,13 @@ impl PdfEditorApp {
             LiquidState::Ready(document) => Arc::clone(document),
             _ => return None,
         };
-        let geometry = self.review_source_geometry_for_current_document()?;
+        // Only paragraphs touching the selected page can span the selection.
+        let pages = review
+            .block_source_lines
+            .iter()
+            .filter(|block| block.lines.iter().any(|line| line.page_index == page))
+            .flat_map(|block| block.lines.iter().map(|line| line.page_index));
+        let geometry = self.review_source_geometry_for_pages(pages)?;
         mapped_paragraph(self.document.as_ref()?, &review, &geometry, page, index)
     }
 }
@@ -316,12 +322,12 @@ mod tests {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
         let document = app.document.as_mut().unwrap();
         document.page_count = 2;
-        document.text_chars = vec![Some(chars("tail")), None];
+        document.text_chars = vec![Some(chars("tail").into()), None];
         app.selection_state.text = Some(TextSelection::range(0, 0, 1, 3));
         let output = ctx.run(Default::default(), |ctx| app.auto_copy_pdf_selection(ctx));
         assert!(copied(&output).is_empty());
         assert!(app.selection_state.pending_copy.is_some());
-        app.document.as_mut().unwrap().text_chars[1] = Some(chars("head"));
+        app.document.as_mut().unwrap().text_chars[1] = Some(chars("head").into());
         let output = ctx.run(Default::default(), |ctx| app.finish_pending_auto_copy(ctx));
         assert_eq!(copied(&output), vec!["tail\nhead"]);
         let output = ctx.run(Default::default(), |ctx| app.finish_pending_auto_copy(ctx));
@@ -331,7 +337,7 @@ mod tests {
     #[test]
     fn stale_selection_and_marker_mode_do_not_copy() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
-        app.document.as_mut().unwrap().text_chars = vec![Some(chars("tail")), None];
+        app.document.as_mut().unwrap().text_chars = vec![Some(chars("tail").into()), None];
         app.selection_state.text = Some(TextSelection::range(0, 0, 1, 3));
         let _ = ctx.run(Default::default(), |ctx| app.auto_copy_pdf_selection(ctx));
         app.selection_state.text = Some(TextSelection::range(0, 0, 0, 1));
@@ -346,7 +352,7 @@ mod tests {
     #[test]
     fn slow_selection_never_overwrites_a_later_copy_or_an_unfocused_clipboard() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
-        app.document.as_mut().unwrap().text_chars = vec![Some(chars("tail")), None];
+        app.document.as_mut().unwrap().text_chars = vec![Some(chars("tail").into()), None];
         app.selection_state.text = Some(TextSelection::range(0, 0, 1, 3));
         let _ = ctx.run(Default::default(), |ctx| app.auto_copy_pdf_selection(ctx));
         let _ = ctx.run(egui::RawInput { focused: false, ..Default::default() }, |ctx| {
@@ -356,9 +362,11 @@ mod tests {
 
         let _ = ctx.run(Default::default(), |ctx| app.auto_copy_pdf_selection(ctx));
         assert!(app.selection_state.pending_copy.is_some());
-        let explicit = ctx.run(Default::default(), |ctx| app.copy_text_to_clipboard(ctx, "newer copy".to_owned()));
+        let explicit = ctx.run(Default::default(), |ctx| {
+            app.copy_text_to_clipboard(ctx, "newer copy".to_owned())
+        });
         assert_eq!(copied(&explicit), vec!["newer copy"]);
-        app.document.as_mut().unwrap().text_chars[1] = Some(chars("head"));
+        app.document.as_mut().unwrap().text_chars[1] = Some(chars("head").into());
         let output = ctx.run(Default::default(), |ctx| app.finish_pending_auto_copy(ctx));
         assert!(copied(&output).is_empty());
     }
@@ -366,7 +374,7 @@ mod tests {
     #[test]
     fn dragging_with_arrow_copies_the_text_only_when_released() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
-        let text = "Select this"
+        let text: Vec<_> = "Select this"
             .chars()
             .enumerate()
             .map(|(index, ch)| PageTextChar {
@@ -382,7 +390,7 @@ mod tests {
                 italic: false,
             })
             .collect();
-        app.document.as_mut().unwrap().text_chars[0] = Some(text);
+        app.document.as_mut().unwrap().text_chars[0] = Some(text.into());
         app.settings.sidebar_in_pdf = false;
         app.zoom = 0.7;
         app.target_zoom = 0.7;
@@ -555,11 +563,9 @@ mod tests {
         let (mut app, _ctx, _worker) = annotation_saving::tests::fixture();
         let loaded = app.document.as_mut().unwrap();
         loaded.page_count = 2;
-        loaded.text_chars = vec![Some(chars("abc")), Some(chars("def"))];
+        loaded.text_chars = vec![Some(chars("abc").into()), Some(chars("def").into())];
         for page in 0..2 {
-            for (index, ch) in loaded.text_chars[page]
-                .as_mut()
-                .unwrap()
+            for (index, ch) in Arc::make_mut(loaded.text_chars[page].as_mut().unwrap())
                 .iter_mut()
                 .enumerate()
             {
@@ -612,7 +618,7 @@ mod tests {
         );
         loaded.text_chars[1] = None;
         assert!(mapped_paragraph(loaded, &review, &geometry, 0, 1).is_none());
-        loaded.text_chars[1] = Some(chars("def"));
+        loaded.text_chars[1] = Some(chars("def").into());
         review.blocks.push(review.blocks[0].clone());
         review.block_source_lines.push(LiquidBlockSourceLines {
             block_index: 1,
@@ -652,7 +658,7 @@ mod tests {
                 italic: false,
             }));
         }
-        app.document.as_mut().unwrap().text_chars[0] = Some(text);
+        app.document.as_mut().unwrap().text_chars[0] = Some(text.into());
         app.settings.sidebar_in_pdf = false;
         app.zoom = 0.7;
         app.target_zoom = 0.7;

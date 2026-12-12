@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn highlight_preview_uses_only_characters_inside_the_marker() {
         let (mut app, _ctx, _worker) = annotation_saving::tests::fixture();
-        let chars = "Read me outside"
+        let chars: Vec<_> = "Read me outside"
             .chars()
             .enumerate()
             .map(|(index, ch)| PageTextChar {
@@ -442,7 +442,7 @@ mod tests {
                 italic: false,
             })
             .collect();
-        app.document.as_mut().unwrap().text_chars[0] = Some(chars);
+        app.document.as_mut().unwrap().text_chars[0] = Some(chars.into());
         let mut highlight = marker(0, 700.0, MarkerStyle::Highlight);
         highlight.rect.right = 90.0;
         assert_eq!(marker_excerpt(&highlight, app.document.as_ref()), "Read me");

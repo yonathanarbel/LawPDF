@@ -12,7 +12,6 @@ use std::thread;
 use std::time::SystemTime;
 use std::time::{Instant, UNIX_EPOCH};
 
-use crossbeam_channel::Sender;
 use libloading::Library;
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +52,7 @@ const LM2_D1_RUNTIME_FOOTER_ARTIFACT_OVERLAY_VERSION: &str =
     "d1-footer-artifact-v1-guarded-no-contact";
 const LM2_FOOTNOTE_MONOTONE_OVERLAY_VERSION: &str = "footnote-monotone-v1-marker-context";
 const LM2_FOOTNOTE_CARRYOVER_OVERLAY_VERSION: &str = "footnote-carryover-v1-open-prev-smallfont";
-const LM2_ASSEMBLY_CACHE_VERSION: &str = "lm2-assembly-v158-watermark-extraction";
+const LM2_ASSEMBLY_CACHE_VERSION: &str = "lm2-assembly-v159-titles-displays-scan-notes";
 const LM2_MAX_NOTE_MARKER: u16 = 999;
 const LM2_TABLE_FIGURE_ROUTER_OVERLAY_VERSION: &str = "table-figure-router-v4-default-on";
 const LM2_PAGE_OBJECT_OVERLAY_VERSION: &str = "page-object-overlay-v1-guarded-ruled-path";
@@ -505,6 +504,7 @@ pub struct LiquidMode2Request {
 
 #[derive(Debug, Clone)]
 pub struct LiquidMode2Event {
+    pub generation: std::sync::Weak<()>,
     pub document_epoch: u64,
     pub path: PathBuf,
     pub complete: bool,
@@ -1080,7 +1080,12 @@ struct Lm2PymupdfGroupingBlock {
     source_line_ids: Vec<String>,
 }
 
-pub fn spawn_liquid_mode2_job(request: LiquidMode2Request, tx: Sender<LiquidMode2Event>, repaint: egui::Context) {
+pub fn spawn_liquid_mode2_job(
+    mut request: LiquidMode2Request,
+    generation: std::sync::Weak<()>,
+    prepare_source: impl FnOnce(&mut LiquidMode2Request) + Send + 'static,
+    deliver: impl Fn(LiquidMode2Event) + Send + 'static,
+) {
     thread::Builder::new()
         .name("lawpdf-review-mode".to_owned())
         .spawn(move || {
@@ -1091,7 +1096,14 @@ pub fn spawn_liquid_mode2_job(request: LiquidMode2Request, tx: Sender<LiquidMode
             // as a dropped channel: the UI keeps showing "Preparing Review
             // Mode..." forever when no event ever arrives.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_liquid_mode2_job(request, &tx, &repaint);
+                if generation.strong_count() == 0 {
+                    return;
+                }
+                prepare_source(&mut request);
+                if generation.strong_count() == 0 {
+                    return;
+                }
+                run_liquid_mode2_job(request, &generation, &deliver);
             }));
             if let Err(payload) = outcome {
                 let message = format!(
@@ -1099,7 +1111,8 @@ pub fn spawn_liquid_mode2_job(request: LiquidMode2Request, tx: Sender<LiquidMode
                     panic_payload_message(payload.as_ref())
                 );
                 eprintln!("{message}");
-                let _ = tx.send(LiquidMode2Event {
+                deliver(LiquidMode2Event {
+                    generation: generation.clone(),
                     document_epoch,
                     path,
                     complete: true,
@@ -1107,7 +1120,6 @@ pub fn spawn_liquid_mode2_job(request: LiquidMode2Request, tx: Sender<LiquidMode
                     runtime_choice,
                     result: Err(message),
                 });
-                repaint.request_repaint();
             }
         })
         .expect("spawn Review Mode worker thread");
@@ -1125,7 +1137,11 @@ pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> Str
     }
 }
 
-fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Event>, repaint: &egui::Context) {
+fn run_liquid_mode2_job(
+    request: LiquidMode2Request,
+    generation: &std::sync::Weak<()>,
+    deliver: &impl Fn(LiquidMode2Event),
+) {
     {
         let document_epoch = request.document_epoch;
         let path = request.path.clone();
@@ -1135,7 +1151,8 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
         if request.preview_only {
             let preview_page_count = request.pages.len();
             let result = prepare_liquid_mode2_document(request);
-            let _ = tx.send(LiquidMode2Event {
+            deliver(LiquidMode2Event {
+                generation: generation.clone(),
                 document_epoch,
                 path,
                 complete: false,
@@ -1143,7 +1160,6 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
                 runtime_choice,
                 result,
             });
-            repaint.request_repaint();
             return;
         }
         if !request.skip_progressive_preview
@@ -1152,7 +1168,8 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
                 lm2_progressive_preview_request(&request)
             && let Ok(document) = prepare_liquid_mode2_document(preview_request)
         {
-            let _ = tx.send(LiquidMode2Event {
+            deliver(LiquidMode2Event {
+                generation: generation.clone(),
                 document_epoch,
                 path: path.clone(),
                 complete: false,
@@ -1160,9 +1177,14 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
                 runtime_choice,
                 result: Ok(document),
             });
-            repaint.request_repaint();
+        }
+        if generation.strong_count() == 0 {
+            return;
         }
         let result = prepare_liquid_mode2_document(request);
+        if generation.strong_count() == 0 {
+            return;
+        }
         if let Ok(document) = &result {
             let _ = save_fast_cached_lm2_document(
                 &path,
@@ -1172,7 +1194,8 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
                 document,
             );
         }
-        let _ = tx.send(LiquidMode2Event {
+        deliver(LiquidMode2Event {
+            generation: generation.clone(),
             document_epoch,
             path,
             complete: true,
@@ -1180,7 +1203,6 @@ fn run_liquid_mode2_job(request: LiquidMode2Request, tx: &Sender<LiquidMode2Even
             runtime_choice,
             result,
         });
-        repaint.request_repaint();
     }
 }
 

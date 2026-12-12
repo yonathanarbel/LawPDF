@@ -11189,6 +11189,38 @@ fn lm2_title_recovery_stops_before_conjoined_author_names() {
 }
 
 #[test]
+fn notes_multiline_title_keeps_hidden_prefix_and_all_source_lines() {
+    let rows = [
+        "NOTES",
+        "PROVING INTENT: A",
+        "DIFFERENT APPROACH TO",
+        "AUTOMATED DECISIONS",
+        "The first paragraph begins here.",
+    ];
+    let decoded = rows
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let line = lm2_test_source_line(&format!("p0:l{i}"), i, text, 1.07, true, None);
+            (
+                line,
+                if i == 1 {
+                    Lm2Action::HideNoise
+                } else {
+                    Lm2Action::Keep
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let (title, blocks, sources) = build_lm2_blocks("article.pdf", &decoded);
+    assert_eq!(title, rows[1..4].join(" "));
+    assert_eq!(blocks[0].role, LiquidBlockRole::Title);
+    assert_eq!(sources[0].lines.len(), 3);
+    assert_eq!(sources[0].lines[0].line_index, 1);
+    assert!(blocks.iter().any(|block| block.text == rows[4]));
+}
+
+#[test]
 fn lm2_recovers_left_aligned_uppercase_title_after_article_label() {
     let label = lm2_test_source_line(
         "p0:l4",
@@ -17829,4 +17861,103 @@ fn attached_ascii_callout_range_skips_digits_glued_to_letters() {
     assert_eq!(attached_ascii_callout_range(text, 12, 0), Some((25, 27)));
     let text = "as the rule provides,7 and";
     assert_eq!(attached_ascii_callout_range(text, 7, 0), Some((21, 22)));
+}
+
+#[test]
+fn cited_uppercase_display_rejoins_only_contiguous_lines_and_preserves_callout() {
+    use LiquidBlockRole::{Heading, Noise, Paragraph, Quote};
+    let rows = [
+        (Paragraph, "The contract included this notice:"),
+        (Heading, "THE TERMS APPLY TO EVERY TRANS-"),
+        (Heading, "ACTION. SEND WRITTEN NOTICE TO THE FOLLOWING"),
+        (Noise, "ADDRESS OR CALL THE OFFICE FOR DETAILS."),
+        (Paragraph, "FURTHER TERMS APPLY.\u{e000}17\u{e001}"),
+        (Paragraph, "The next paragraph starts here."),
+    ];
+    let mut blocks = Vec::new();
+    let mut sources = Vec::new();
+    let mut decoded = Vec::new();
+    for (index, (role, text)) in rows.into_iter().enumerate() {
+        let raw = if index == 1 {
+            "THE TERMS APPLY TO EVERY TRANS\u{2}"
+        } else {
+            text
+        };
+        let line =
+            lm2_test_source_line(&format!("p0:l{index}"), index, raw, 1.0, false, Some(role));
+        blocks.push(LiquidBlock {
+            role,
+            text: text.to_owned(),
+            label: None,
+        });
+        sources.push(LiquidBlockSourceLines {
+            block_index: index,
+            lines: vec![line_ref(&line, role)],
+        });
+        decoded.push((line, Lm2Action::Keep));
+    }
+    sources[3].lines[0].page_index = 1;
+    restore_uppercase_displays(&mut blocks, &mut sources, &decoded);
+    assert_eq!(blocks.len(), 6);
+    sources[3].lines[0].page_index = 0;
+    restore_uppercase_displays(&mut blocks, &mut sources, &decoded);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].role, Quote);
+    assert!(blocks[1].text.contains("TRANSACTION. SEND"));
+    assert!(blocks[1].text.contains("ADDRESS OR CALL"));
+    assert!(blocks[1].text.ends_with("\u{e000}17\u{e001}"));
+    assert_eq!(sources[1].lines.len(), 4);
+    assert_eq!(sources[2].block_index, 2);
+}
+
+#[test]
+fn scanned_sections_and_notes_stay_readable_without_assumed_body_markers() {
+    use LiquidBlockRole::{Heading, Marginalia, Noise, Paragraph};
+    let mut blocks = Vec::new();
+    let mut sources = Vec::new();
+    let mut decoded = Vec::new();
+    for (page, index, text, role) in [
+        (0, 10, "7. See the accompanying text.", Noise),
+        (1, 1, "II. THE SECOND PART", Noise),
+        (
+            1,
+            2,
+            "A paragraph with an illegible superscript.",
+            Paragraph,
+        ),
+        (1, 3, "8. See the reference (first edition", Paragraph),
+        (1, 4, "1973).", Noise),
+    ] {
+        let mut line =
+            lm2_test_source_line(&format!("p{page}:l{index}"), index, text, 1.0, false, None);
+        line.page_index = page;
+        if page == 0 {
+            line.role_hint = Some(Marginalia);
+            line.in_footnote_zone = true;
+        }
+        sources.push(LiquidBlockSourceLines {
+            block_index: blocks.len(),
+            lines: vec![line_ref(&line, role)],
+        });
+        blocks.push(LiquidBlock {
+            role,
+            text: text.into(),
+            label: None,
+        });
+        decoded.push((line, Lm2Action::Keep));
+    }
+    restore_scanned_sections_and_notes(&mut blocks, &mut sources, &decoded);
+    assert_eq!(blocks[0].role, Noise);
+    for (line, _) in &mut decoded {
+        line.synthetic_text_geometry = true;
+    }
+    restore_scanned_sections_and_notes(&mut blocks, &mut sources, &decoded);
+    assert_eq!(blocks.len(), 4);
+    assert_eq!(blocks[0].role, Marginalia);
+    assert_eq!(blocks[1].role, Heading);
+    assert_eq!(blocks[2].text, "A paragraph with an illegible superscript.");
+    assert_eq!(blocks[3].role, Marginalia);
+    assert!(blocks[3].text.ends_with("edition 1973)."));
+    assert_eq!(sources[3].lines[0].note_markers, vec![8]);
+    assert_eq!(sources[3].lines.len(), 2);
 }

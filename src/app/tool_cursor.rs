@@ -121,7 +121,7 @@ mod tests {
     fn marker_cursor_shows_the_active_color_over_the_pdf_only() {
         let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
         app.settings.sidebar_in_pdf = false;
-        app.document.as_mut().unwrap().text_chars[0] = Some(Vec::new());
+        app.document.as_mut().unwrap().text_chars[0] = Some(Vec::new().into());
         app.active_tool = Tool::Marker;
         app.marker_preset_index = 2;
         let texture = ctx.load_texture(
@@ -243,7 +243,10 @@ mod tests {
         document.pages = vec![PageInfo::new(612.0, 792.0); 2];
         document.native_text = vec!["tail".to_owned(), "head".to_owned()];
         document.native_text_loaded = vec![true, true];
-        document.text_chars = vec![Some(chars("tail", 30.0)), Some(chars("head", 742.0))];
+        document.text_chars = vec![
+            Some(chars("tail", 30.0).into()),
+            Some(chars("head", 742.0).into()),
+        ];
         document.links = vec![Vec::new(), Vec::new()];
         app.settings.sidebar_in_pdf = false;
         app.active_tool = Tool::Marker;
