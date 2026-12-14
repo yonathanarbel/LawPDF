@@ -24,7 +24,7 @@ The previous signing identity became unavailable on the maintainer's accessible
 computers. With the maintainer's authorization, 0.2.94 introduces a new public
 key and the Keychain service `LawPDF release manifest signing v2`.
 If you use 0.2.92 or earlier, install the [latest release](https://github.com/yonathanarbel/LawPDF/releases/latest)
-manually once. You can go directly to 0.2.95 without installing 0.2.94 first.
+manually once. You can skip 0.2.94 and go straight to the latest version.
 Older versions cannot verify the new key. LawPDF keeps the previous public
 key only for historical verification and regression tests.
 
