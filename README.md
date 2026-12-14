@@ -6,9 +6,9 @@ That's the ambition behind LawPDF: a reader built around how legal scholars actu
 Created by **Professor Yonathan Arbel**, LawPDF is a free, open-source desktop PDF
 reader and annotation editor for Windows, Apple-silicon Macs, and Linux x86_64.
 
-Version 0.2.96 gets the first page on screen sooner. When you reopen a PDF,
-LawPDF draws the page where you left off before loading nearby pages. See the
-[release notes](docs/releases/v0.2.96.md),
+Version 0.2.97 uses less memory to render pages. When you jump ahead in a
+PDF or revisit a cached scan, the page can appear sooner. See the
+[release notes](docs/releases/v0.2.97.md),
 [Linux setup](docs/LINUX.md), and [Windows printing](docs/PRINTING.md).
 
 Read the article, follow the footnotes, and keep your place. **Review Mode**
@@ -34,23 +34,23 @@ Choose the matching result to make that note's button open the source during
 the reading session. Search results are suggestions, not verified matches.
 
 The “world's best” line expresses the creator's vision, not an independently
-tested ranking. **Version 0.2.96 is a public beta.**
+tested ranking. **Version 0.2.97 is a public beta.**
 
-**Updating from 0.2.92 or earlier? Install 0.2.96 manually once.**
-The direct Windows and Mac editions of 0.2.94 and 0.2.95 can use the built-in updater.
+**Updating from 0.2.92 or earlier? Install 0.2.97 manually once.**
+The direct Windows and Mac editions of 0.2.94 through 0.2.96 can use the built-in updater.
 Linux updates remain manual. See the [signing key transition](docs/CODE_SIGNING.md#identity-transition-in-0294).
 
 ## Download
 
-[**Download LawPDF for Windows, Mac, or Linux**](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.96)
+[**Download LawPDF for Windows, Mac, or Linux**](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.97)
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
 | Windows Store | [Microsoft Store](https://apps.microsoft.com/detail/9MZXSP0C423F) | Microsoft-signed package and Store-managed updates; check the version offered while updates await certification |
-| Windows installer | [LawPDFSetup-x64.exe](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.96/LawPDFSetup-x64.exe) | 64-bit Windows; installation may request administrator approval |
-| Windows portable | [LawPDF-windows-portable-x64.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.96/LawPDF-windows-portable-x64.zip) | Extract the entire ZIP, then run `lawpdf.exe` |
-| Mac | [LawPDF-macos.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.96/LawPDF-macos.zip) | Apple silicon (M-series), macOS 13 or later; Intel Macs are not supported by this build |
-| Linux | [LawPDF-linux-x86_64.tar.gz](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.96/LawPDF-linux-x86_64.tar.gz) | x86_64 Ubuntu 24.04 or a compatible modern glibc desktop; see [Linux setup](docs/LINUX.md) |
+| Windows installer | [LawPDFSetup-x64.exe](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDFSetup-x64.exe) | For 64-bit Windows. Installation may require administrator approval. |
+| Windows portable | [LawPDF-windows-portable-x64.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDF-windows-portable-x64.zip) | Extract the entire ZIP, then run `lawpdf.exe` |
+| Mac | [LawPDF-macos.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDF-macos.zip) | Requires an Apple silicon Mac (M-series) with macOS 13 or later. |
+| Linux | [LawPDF-linux-x86_64.tar.gz](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDF-linux-x86_64.tar.gz) | For x86_64 Ubuntu 24.04 or a compatible modern glibc desktop. See [Linux setup](docs/LINUX.md). |
 
 Close older LawPDF versions before installing or opening the new version.
 Keep a backup of important PDFs while trying the beta.
@@ -151,13 +151,14 @@ keyring. See [Linux setup](docs/LINUX.md) for details.
 
 ## What to expect from this beta
 
-On Mac, an empty LawPDF window prepares fonts in the background so you can
-start reading sooner when you open a PDF.
+In a four-PDF test on an Apple M1, median page preparation time fell 22–26%
+at two high-resolution settings. Steady scrolling changed little. Performance
+varies with the PDF and your hardware.
 OCR may still miss superscripts in scans. Check quotations and citations against
 the original PDF. Publication verifies package checksums, GitHub
 build provenance, the signed update manifest, and exact Windows installation
-evidence. See the [release verification](docs/releases/v0.2.96.md) and downloadable
-[artifact record](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.96/RELEASE-VERIFICATION.json).
+evidence. See the [release verification](docs/releases/v0.2.97.md) and downloadable
+[artifact record](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/RELEASE-VERIFICATION.json).
 Hosted Windows installation checks do not establish testing on the maintainer's
 own Windows hardware.
 
@@ -200,5 +201,5 @@ The Linux and imported-comment foundations adapt Sarah Lawsky's MIT-licensed
 LawPDF fork; see [Contributors](CONTRIBUTORS.md). Bundled third-party components
 and models are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Technical evidence and remaining qualification work are documented in
-[the current release evidence](docs/releases/v0.2.96.md)
+[the current release evidence](docs/releases/v0.2.97.md)
 and [release procedure](docs/RELEASING.md).
