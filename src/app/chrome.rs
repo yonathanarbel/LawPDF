@@ -251,7 +251,9 @@ impl PdfEditorApp {
     }
 
     pub(super) fn draw_masthead(&mut self, ctx: &Context) {
-        self.request_masthead_text();
+        if !self.awaiting_first_page_request() {
+            self.request_masthead_text();
+        }
         let identity = self.masthead_identity_for_view();
         egui::TopBottomPanel::top("masthead")
             .frame(egui::Frame::NONE.fill(self.app_palette().bar))

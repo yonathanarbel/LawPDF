@@ -22,8 +22,11 @@ const INTERACTIVE_DEADLINE: Duration = Duration::from_secs(10);
 const OPENING_PREVIEW_DEADLINE: Duration = Duration::from_secs(2);
 static BATCH_CLIENT: OnceLock<Mutex<Option<ProcessClient>>> = OnceLock::new();
 static INTERACTIVE_CLIENT: OnceLock<Mutex<Option<ProcessClient>>> = OnceLock::new();
-static BATCH_CHILD: OnceLock<Mutex<Option<Weak<Mutex<Child>>>>> = OnceLock::new();
-static INTERACTIVE_CHILD: OnceLock<Mutex<Option<Weak<Mutex<Child>>>>> = OnceLock::new();
+type ChildRegistry = OnceLock<Mutex<Option<Weak<Mutex<Child>>>>>;
+static BATCH_CHILD: ChildRegistry = OnceLock::new();
+static INTERACTIVE_CHILD: ChildRegistry = OnceLock::new();
+#[cfg(target_os = "macos")]
+static WARMING_CHILD: ChildRegistry = OnceLock::new();
 static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
@@ -39,7 +42,7 @@ impl WorkerLane {
             Self::Interactive => &INTERACTIVE_CLIENT,
         }
     }
-    fn child(self) -> &'static OnceLock<Mutex<Option<Weak<Mutex<Child>>>>> {
+    fn child(self) -> &'static ChildRegistry {
         match self {
             Self::Batch => &BATCH_CHILD,
             Self::Interactive => &INTERACTIVE_CHILD,
@@ -50,6 +53,8 @@ impl WorkerLane {
 #[derive(Clone, Serialize, Deserialize)]
 enum Request {
     Ready,
+    #[cfg(target_os = "macos")]
+    WarmFonts,
     Open {
         path: PathBuf,
         optimized: bool,
@@ -116,7 +121,7 @@ struct ProcessClient {
 }
 
 impl ProcessClient {
-    fn start(lane: WorkerLane) -> io::Result<Self> {
+    fn start(lane: WorkerLane, registry: &ChildRegistry) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("--pdf-worker")
@@ -150,8 +155,7 @@ impl ProcessClient {
             .take()
             .ok_or_else(|| io::Error::other("No PDF worker output"))?;
         let child = Arc::new(Mutex::new(child));
-        *lane
-            .child()
+        *registry
             .get_or_init(|| Mutex::new(None))
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::downgrade(&child));
@@ -213,16 +217,69 @@ impl Drop for ProcessClient {
     }
 }
 
+/// Prepare the Mac font index only while the reader is empty. The candidate
+/// stays outside the interactive slot until ready, so an immediate open never
+/// waits for it. If a real request wins the race, dropping the spare reaps it.
+#[cfg(target_os = "macos")]
+pub fn warm_idle_renderer() {
+    let _ = std::thread::Builder::new()
+        .name("pdf-font-warmup".into())
+        .spawn(|| {
+            // Finder can deliver its open event just after window creation.
+            std::thread::sleep(Duration::from_millis(350));
+            prepare_idle_renderer();
+        });
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_idle_renderer() {
+    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire)
+        || BATCH_CLIENT.get().is_some()
+        || INTERACTIVE_CLIENT.get().is_some()
+    {
+        return;
+    }
+    let Ok(candidate) = ProcessClient::start(WorkerLane::Interactive, &WARMING_CHILD) else {
+        return;
+    };
+    if !matches!(
+        candidate.call(Request::WarmFonts, INTERACTIVE_DEADLINE),
+        Ok(Ok(Response::Ready))
+    ) {
+        return;
+    }
+    INTERACTIVE_CLIENT.get_or_init(|| {
+        let mut warming = WARMING_CHILD
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+            return Mutex::new(None);
+        }
+        *INTERACTIVE_CHILD
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = warming.take();
+        Mutex::new(Some(candidate))
+    });
+}
+
 pub fn shutdown() {
     crate::diagnostics::event("pdf_worker_shutdown_requested");
     SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::Release);
+    #[cfg(target_os = "macos")]
+    terminate_child(&WARMING_CHILD);
     terminate_worker(WorkerLane::Batch);
     terminate_worker(WorkerLane::Interactive);
     crate::diagnostics::event("pdf_worker_shutdown_complete");
 }
 
 fn terminate_worker(lane: WorkerLane) {
-    if let Some(registry) = lane.child().get()
+    terminate_child(lane.child());
+}
+
+fn terminate_child(child: &ChildRegistry) {
+    if let Some(registry) = child.get()
         && let Some(child) = registry
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -269,7 +326,7 @@ fn call_with_policy(
             "LawPDF is closing"
         );
         if client.is_none() {
-            *client = Some(ProcessClient::start(lane).map_err(|error| {
+            *client = Some(ProcessClient::start(lane, lane.child()).map_err(|error| {
                 crate::diagnostics::error("pdf_worker_start_error", &error.to_string());
                 anyhow!(
                     "Could not start the isolated PDF worker. Reinstall LawPDF if this continues."
@@ -487,6 +544,17 @@ fn protocol_error() -> anyhow::Error {
 #[cfg(feature = "devtools")]
 pub fn verify_supervision(path: &Path) -> Result<()> {
     let original = crate::document_store::FileRevision::read(path).map_err(anyhow::Error::msg)?;
+    let child_id = |lane: WorkerLane| -> Option<u32> {
+        let child = lane.child().get()?.lock().ok()?.as_ref()?.upgrade()?;
+        let id = child.lock().ok()?.id();
+        Some(id)
+    };
+    #[cfg(target_os = "macos")]
+    let warmed_id = {
+        prepare_idle_renderer();
+        child_id(WorkerLane::Interactive)
+            .ok_or_else(|| anyhow!("The idle Mac renderer was not ready"))?
+    };
     let engine = PdfEngine::new()?;
     let document = engine.load_document(path)?;
     anyhow::ensure!(document.page_count > 0, "The QA PDF has no pages");
@@ -512,11 +580,11 @@ pub fn verify_supervision(path: &Path) -> Result<()> {
             && batch_page.rgba == interactive_page.rgba,
         "Separate workers returned different page pixels"
     );
-    let child_id = |lane: WorkerLane| -> Option<u32> {
-        let child = lane.child().get()?.lock().ok()?.as_ref()?.upgrade()?;
-        let id = child.lock().ok()?.id();
-        Some(id)
-    };
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        child_id(WorkerLane::Interactive) == Some(warmed_id),
+        "The first interactive page did not reuse the prepared font index"
+    );
     anyhow::ensure!(
         child_id(WorkerLane::Batch).is_some()
             && child_id(WorkerLane::Interactive).is_some()
@@ -650,6 +718,8 @@ pub fn run_worker() -> io::Result<()> {
 
 fn execute(engine: &NativePdfEngine, request: Request) -> Result<Response> {
     match &request {
+        #[cfg(target_os = "macos")]
+        Request::WarmFonts => {}
         Request::Ready | Request::Close { .. } => {}
         #[cfg(feature = "devtools")]
         Request::TestDelay { .. } => {}
@@ -684,6 +754,11 @@ fn execute(engine: &NativePdfEngine, request: Request) -> Result<Response> {
     }
     match request {
         Request::Ready => Ok(Response::Ready),
+        #[cfg(target_os = "macos")]
+        Request::WarmFonts => {
+            engine.warm_standard_fonts()?;
+            Ok(Response::Ready)
+        }
         Request::Open { path, optimized } => engine
             .load_document_adaptive(&path, optimized)
             .map(Response::Document),

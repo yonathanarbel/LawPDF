@@ -127,6 +127,16 @@ impl NativePdfEngine {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn warm_standard_fonts(&self) -> Result<()> {
+        // The first standard font can trigger a process-wide scan of macOS font
+        // folders. Use an empty in-memory document, without reading a user's PDF.
+        let _native_access = lock_pdfium();
+        let mut document = self.pdfium.create_new_pdf()?;
+        document.fonts_mut().helvetica();
+        Ok(())
+    }
+
     pub fn load_document_adaptive(
         &self,
         path: &Path,

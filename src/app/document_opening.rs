@@ -3,7 +3,6 @@ use crate::render_worker::OpenedDocument;
 
 pub(super) struct OpenOptions {
     activate: bool,
-    prefetch: bool,
 }
 
 #[cfg(test)]
@@ -39,11 +38,94 @@ mod tests {
     }
 
     #[test]
+    fn opening_requests_the_reading_page_before_neighbors_at_the_final_zoom() {
+        use crate::model::{OcrPageState, PageInfo};
+        use crate::render_worker::OpenTimings;
+        use crate::settings::{ReadingView, RecentDocument};
+
+        for reading_page in [0, 11] {
+            let source = tempfile::NamedTempFile::new().unwrap();
+            let path = source.path().canonicalize().unwrap();
+            let (mut app, ctx, requests) = empty_app();
+            if reading_page != 0 {
+                app.settings.recent_documents.push(RecentDocument {
+                    path: path.to_string_lossy().into_owned(),
+                    title: String::new(),
+                    authors: String::new(),
+                    citation: String::new(),
+                    page: reading_page,
+                    page_fraction: 0.1,
+                    view: ReadingView::Pdf,
+                    review_block: None,
+                    last_seen_unix: 1,
+                });
+            }
+            app.open_prepared_paths_in_tabs(vec![path.clone()], 0, vec![], &ctx, true);
+            assert!(matches!(
+                requests.try_recv().unwrap(),
+                RenderRequest::OpenDocument { .. }
+            ));
+            let opened = OpenedDocument {
+                document: LoadedDocument {
+                    path: path.clone(),
+                    title: "Article".into(),
+                    page_count: 19,
+                    pages: vec![PageInfo::new(612.0, 792.0); 19],
+                    native_text: vec![String::new(); 19],
+                    native_text_loaded: vec![false; 19],
+                    text_chars: vec![None; 19],
+                    links: vec![vec![]; 19],
+                    links_loaded: false,
+                    optimized: true,
+                },
+                ocr_states: vec![OcrPageState::Idle; 19],
+                revision: crate::document_store::FileRevision::read(&path).unwrap(),
+                annotations: vec![],
+                recovery_pending: false,
+                timings: OpenTimings {
+                    snapshot: Duration::ZERO,
+                    metadata: Duration::ZERO,
+                    annotations: Duration::ZERO,
+                    revision_and_recovery: Duration::ZERO,
+                },
+            };
+            app.finish_document_open(path, Ok(opened), &ctx);
+            app.sidebar_tab = SidebarTab::Pages;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                app.apply_pending_reading_resume(ctx);
+                app.draw_masthead(ctx);
+                app.draw_side_panel(ctx);
+                app.draw_document(ctx);
+            });
+            assert!(!app.awaiting_first_page_request());
+            let queued = requests.try_iter().collect::<Vec<_>>();
+            assert!(matches!(queued.first(), Some(RenderRequest::Page { .. })));
+            let pages = queued
+                .into_iter()
+                .filter_map(|request| match request {
+                    RenderRequest::Page {
+                        key, render_scale, ..
+                    } => Some((key.page_index, render_scale)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let scale = app.page_render_scale(&ctx, 612.0, 792.0);
+            assert_eq!(pages.first(), Some(&(reading_page, scale)), "{pages:?}");
+            assert_eq!(pages.iter().filter(|(p, _)| *p == reading_page).count(), 1);
+            assert!(pages.iter().any(|(p, _)| *p == reading_page + 1));
+        }
+    }
+
+    #[test]
     fn opening_preview_is_read_only_and_clears_on_open_failure() {
         let source = tempfile::NamedTempFile::new().unwrap();
         let path = source.path().canonicalize().unwrap();
         let (mut app, ctx, requests) = empty_app();
-        assert!(app.load_document_with_options(path.clone(), &ctx, true, true, false));
+        assert!(app.request_document_open(path.clone(), &ctx, true));
         assert!(matches!(
             requests.try_recv().unwrap(),
             RenderRequest::OpenDocument {
@@ -97,7 +179,7 @@ mod tests {
         let source = tempfile::NamedTempFile::new().unwrap();
         let path = source.path().canonicalize().unwrap();
         let (mut app, ctx, requests) = empty_app();
-        assert!(app.load_document_with_options(path.clone(), &ctx, true, true, false));
+        assert!(app.request_document_open(path.clone(), &ctx, true));
         assert!(matches!(
             requests.try_recv().unwrap(),
             RenderRequest::OpenDocument { .. }
@@ -162,17 +244,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_background_open_keeps_its_retry_options() {
+    fn failed_background_open_retries_in_background() {
         let source = tempfile::NamedTempFile::new().unwrap();
         let path = source.path().canonicalize().unwrap();
         let (mut app, ctx, _requests) = empty_app();
-        assert!(app.load_document_with_options(path.clone(), &ctx, false, false, true));
+        assert!(app.request_document_open(path.clone(), &ctx, false));
         let _ = ctx.run(Default::default(), |ctx| {
             app.finish_document_open(path.clone(), Err("File unavailable.".into()), ctx);
         });
         assert!(matches!(
             &app.notices[0].action,
-            Some(NoticeAction::RetryOpen { path: retry_path, activate: false, prefetch: true })
+            Some(NoticeAction::RetryOpen { path: retry_path, activate: false })
                 if retry_path == &path
         ));
     }
@@ -184,8 +266,8 @@ mod tests {
         let first = first.path().canonicalize().unwrap();
         let second = second.path().canonicalize().unwrap();
         let (mut app, ctx, _requests) = empty_app();
-        assert!(app.load_document_with_options(first.clone(), &ctx, true, true, false));
-        assert!(app.load_document_with_options(second.clone(), &ctx, true, true, false));
+        assert!(app.request_document_open(first.clone(), &ctx, true));
+        assert!(app.request_document_open(second.clone(), &ctx, true));
         let _ = ctx.run(Default::default(), |ctx| {
             app.accept_opening_preview(first.clone(), preview(), ctx);
             assert!(
@@ -219,13 +301,11 @@ pub(super) struct OpeningPreview {
 }
 
 impl PdfEditorApp {
-    pub(super) fn load_document_with_options(
+    pub(super) fn request_document_open(
         &mut self,
         path: PathBuf,
         ctx: &Context,
         activate: bool,
-        _render_first_page: bool,
-        prefetch: bool,
     ) -> bool {
         if activate {
             self.first_page_open_started = Some(Instant::now());
@@ -263,7 +343,7 @@ impl PdfEditorApp {
         match self.render_tx.send(request) {
             Ok(()) => {
                 self.pending_document_opens
-                    .insert(path, OpenOptions { activate, prefetch });
+                    .insert(path, OpenOptions { activate });
                 self.status = "Opening PDF…".to_owned();
                 ctx.request_repaint_after(RENDER_POLL_INTERVAL);
                 true
@@ -307,7 +387,7 @@ impl PdfEditorApp {
                 self.open_into_sbs = false;
                 let message = format!("Could not open this PDF: {error}");
                 self.startup_error = Some(message.clone());
-                self.push_retry_open_notice(message, path, options.activate, options.prefetch);
+                self.push_retry_open_notice(message, path, options.activate);
                 return;
             }
         };
@@ -319,7 +399,6 @@ impl PdfEditorApp {
                     format!("Could not open this PDF: {error}"),
                     path,
                     options.activate,
-                    options.prefetch,
                 );
                 return;
             }
@@ -341,10 +420,8 @@ impl PdfEditorApp {
                 self.apply_startup_view_mode(ctx);
             }
             self.request_document_links();
-            // The visible-page path already queues renders asynchronously.
-            if options.prefetch {
-                self.prefetch_small_document_pages(ctx);
-            }
+            // Let the viewport request the first raster after fit and resume. A
+            // speculative request here can start before the worker knows the focus.
             self.start_review_precompute_if_eligible(ctx);
         }
         if self.open_into_sbs && self.tabs.len() >= 2 {

@@ -161,7 +161,6 @@ const SBS_TEXTURE_CACHE_CAP: usize = PAGE_TEXTURE_CACHE_CAP * 2;
 const PAGE_PREFETCH_RADIUS: usize = 3;
 const PAGE_TEXTURE_CACHE_CAP: usize = 32;
 const TEXTURE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
-const SMALL_DOCUMENT_PREFETCH_LIMIT: usize = 6;
 const NOTCHED_WHEEL_IMMEDIATE_SHARE: f32 = 0.60;
 const NOTCHED_WHEEL_POINT_CHUNK: f32 = 6.0;
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -983,15 +982,8 @@ enum NoticeSeverity {
 
 #[derive(Debug, Clone)]
 enum NoticeAction {
-    RetryOpen {
-        path: PathBuf,
-        activate: bool,
-        prefetch: bool,
-    },
-    RetrySave {
-        epoch: u64,
-        path: PathBuf,
-    },
+    RetryOpen { path: PathBuf, activate: bool },
+    RetrySave { epoch: u64, path: PathBuf },
 }
 
 #[derive(Debug, Clone)]
@@ -1605,6 +1597,9 @@ impl PdfEditorApp {
         let startup_paths = app.settings.startup_paths(startup_paths);
         if !startup_paths.is_empty() {
             app.open_paths_in_tabs(startup_paths, ctx, true);
+        } else {
+            #[cfg(all(target_os = "macos", not(test)))]
+            crate::native_process::warm_idle_renderer();
         }
 
         if !cfg!(test) {
@@ -1934,7 +1929,7 @@ impl PdfEditorApp {
             else {
                 return;
             };
-            self.load_document_with_options(path, ctx, false, false, false);
+            self.request_document_open(path, ctx, false);
             self.open_into_sbs = true;
             return;
         }
@@ -2250,7 +2245,7 @@ impl PdfEditorApp {
 
         let total = paths.len();
         let first = paths.remove(0);
-        self.load_document_with_options(first, ctx, true, true, total == 1);
+        self.request_document_open(first, ctx, true);
 
         if defer_background {
             self.queued_open_paths.extend(paths);
@@ -2263,7 +2258,7 @@ impl PdfEditorApp {
 
         let mut opened = 1;
         for path in paths {
-            if self.load_document_with_options(path, ctx, false, false, false) {
+            if self.request_document_open(path, ctx, false) {
                 opened += 1;
             }
         }
@@ -2277,11 +2272,9 @@ impl PdfEditorApp {
             return;
         };
 
-        self.load_document_with_options(path, ctx, false, false, false);
+        self.request_document_open(path, ctx, false);
         let remaining = self.queued_open_paths.len();
-        if remaining == 0 && self.pending_document_opens.is_empty() {
-            self.prefetch_small_document_pages(ctx);
-        } else {
+        if remaining > 0 || !self.pending_document_opens.is_empty() {
             self.status = format!("Opening PDFs in tabs... {remaining} remaining");
             ctx.request_repaint_after(RENDER_POLL_INTERVAL);
         }
@@ -3956,39 +3949,6 @@ impl PdfEditorApp {
         self.prune_page_texture_cache();
     }
 
-    fn prefetch_small_document_pages(&mut self, ctx: &Context) {
-        let Some((path, pages)) = self.document.as_ref().map(|document| {
-            let pages = document
-                .pages
-                .iter()
-                .enumerate()
-                .skip(1)
-                .map(|(page_index, page)| (page_index, page.width, page.height))
-                .collect::<Vec<_>>();
-            (document.path.clone(), pages)
-        }) else {
-            return;
-        };
-        let page_count = pages.len() + 1;
-        if page_count <= 1 || page_count > PAGE_TEXTURE_CACHE_CAP {
-            return;
-        }
-
-        for (page_index, page_width, page_height) in pages
-            .into_iter()
-            .take(SMALL_DOCUMENT_PREFETCH_LIMIT.saturating_sub(1))
-        {
-            let render_scale = self.page_render_scale(ctx, page_width, page_height);
-            let is_current = self
-                .page_textures
-                .get(&page_index)
-                .is_some_and(|texture| (texture.render_scale - render_scale).abs() < f32::EPSILON);
-            if !is_current {
-                self.request_page_render(ctx, &path, page_index, render_scale);
-            }
-        }
-    }
-
     fn is_current_document(&self, document_epoch: u64, path: &Path) -> bool {
         self.document_epoch == document_epoch
             && self
@@ -4881,6 +4841,16 @@ impl PdfEditorApp {
         })
     }
 
+    // The title and sidebar are laid out before the document. Their jobs share
+    // the render queue and cannot be preempted once the worker picks them up.
+    fn awaiting_first_page_request(&self) -> bool {
+        self.first_page_open_started.is_some()
+            && self.view_mode == DocumentViewMode::Pdf
+            && self.sbs_mode.is_none()
+            && self.page_textures.is_empty()
+            && self.pending_page_renders.is_empty()
+    }
+
     fn ensure_thumbnail_texture(
         &mut self,
         ctx: &Context,
@@ -4888,6 +4858,9 @@ impl PdfEditorApp {
         page_index: usize,
         page_width: f32,
     ) -> Option<ThumbnailTextureView> {
+        if self.awaiting_first_page_request() {
+            return None;
+        }
         let preview_scale = thumbnail_preview_scale(page_width);
         let sharp_scale = thumbnail_sharp_scale(page_width, ctx.pixels_per_point());
         match self.thumbnail_textures.get(&page_index) {
@@ -6136,14 +6109,9 @@ impl PdfEditorApp {
         message: impl Into<String>,
         path: PathBuf,
         activate: bool,
-        prefetch: bool,
     ) {
         let mut notice = Notice::new(message, NoticeSeverity::Error);
-        notice.action = Some(NoticeAction::RetryOpen {
-            path,
-            activate,
-            prefetch,
-        });
+        notice.action = Some(NoticeAction::RetryOpen { path, activate });
         enqueue_notice(&mut self.notices, notice);
     }
 
@@ -6265,15 +6233,11 @@ impl PdfEditorApp {
         if let Some((index, action)) = requested_action {
             self.notices.remove(index);
             match action {
-                NoticeAction::RetryOpen {
-                    path,
-                    activate,
-                    prefetch,
-                } => {
+                NoticeAction::RetryOpen { path, activate } => {
                     if activate || self.tabs.is_empty() {
                         self.startup_error = None;
                     }
-                    self.load_document_with_options(path, ctx, activate, true, prefetch);
+                    self.request_document_open(path, ctx, activate);
                 }
                 NoticeAction::RetrySave { epoch, path } => {
                     self.retry_annotation_save(epoch, path, ctx);
@@ -10035,12 +9999,22 @@ impl PdfEditorApp {
                         let first = target.map_or(visible_start, |page| visible_start.min(page));
                         let last_visible = visible_end.saturating_sub(1);
                         let last = target.map_or(last_visible, |page| last_visible.max(page));
+                        let focus = target.unwrap_or(closest_visible_page);
                         self.render_tx.set_viewport(
                             self.document_epoch,
                             first.saturating_sub(PAGE_PREFETCH_RADIUS),
                             last.saturating_add(PAGE_PREFETCH_RADIUS),
-                            target.unwrap_or(closest_visible_page),
+                            focus,
                         );
+                        // The paint loop starts above the viewport on a resumed page.
+                        // Queue the focus first without changing the order of painting.
+                        if !self.page_textures.contains_key(&focus)
+                            && let Some(page) = page_layouts.get(focus)
+                        {
+                            let scale =
+                                self.page_render_scale(ctx, page.page_width, page.page_height);
+                            self.request_page_render(ctx, &path, focus, scale);
+                        }
                         self.pdf_page_placements.clear();
                         for page_index in visible_pages {
                             let page_layout = page_layouts[page_index];

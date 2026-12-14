@@ -227,13 +227,7 @@ impl PdfEditorApp {
                                 .items
                                 .retain(|item| item.record.original_path != source);
                             self.recovery_ui.visible = !self.recovery_ui.items.is_empty();
-                            self.load_document_with_options(
-                                destination.clone(),
-                                ctx,
-                                true,
-                                false,
-                                true,
-                            );
+                            self.request_document_open(destination.clone(), ctx, true);
                         }
                         self.status = format!(
                             "Saved PDF copy to {}. The original was preserved.",
