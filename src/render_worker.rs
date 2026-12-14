@@ -236,11 +236,11 @@ impl TryFrom<RenderedPage> for PreparedPage {
                 .width
                 .checked_mul(page.height)
                 .and_then(|pixels| pixels.checked_mul(4))
-                != Some(page.rgba.len())
+                != Some(page.rgba.as_slice().len())
         {
             return Err("The PDF worker returned an invalid page image.".to_owned());
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([page.width, page.height], &page.rgba);
+        let image = egui::ColorImage::new([page.width, page.height], page.rgba.into_display());
         Ok(Self {
             page_index: page.page_index,
             width: page.width,
@@ -1184,7 +1184,7 @@ mod tests {
             page_index: 4,
             width: 2,
             height: 1,
-            rgba,
+            rgba: rgba.into(),
         })
         .unwrap();
         assert_eq!(page.page_index, 4);
@@ -1196,7 +1196,7 @@ mod tests {
                     page_index: 0,
                     width,
                     height,
-                    rgba
+                    rgba: rgba.into(),
                 })
                 .is_err()
             );

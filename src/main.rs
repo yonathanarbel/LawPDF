@@ -27,6 +27,7 @@ mod model;
 mod native_process;
 mod ocr;
 mod page_geometry;
+mod page_pixels;
 mod page_text_codec;
 mod pdf_backend;
 mod performance_cache;

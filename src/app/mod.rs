@@ -16646,7 +16646,7 @@ mod app_tests {
                     page_index: page,
                     width: 2,
                     height: 2,
-                    rgba: vec![255; 16],
+                    rgba: vec![255; 16].into(),
                 })
                 .unwrap()),
             })
@@ -16681,7 +16681,7 @@ mod app_tests {
                 page_index,
                 width: 2,
                 height: 2,
-                rgba: vec![255; 16],
+                rgba: vec![255; 16].into(),
             })
             .unwrap()
         };

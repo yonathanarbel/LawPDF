@@ -448,7 +448,7 @@ fn benchmark_document(
                         image_dir.join(format!("d{document_index:03}-p{page_index:04}.png"));
                     if let Err(save_error) = image::save_buffer(
                         &image_path,
-                        &rendered.rgba,
+                        rendered.rgba.as_slice(),
                         rendered.width as u32,
                         rendered.height as u32,
                         ColorType::Rgba8,

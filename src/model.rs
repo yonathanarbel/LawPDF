@@ -357,7 +357,7 @@ pub struct RenderedPage {
     pub width: usize,
     pub height: usize,
     #[serde(skip)]
-    pub rgba: Vec<u8>,
+    pub rgba: crate::page_pixels::PagePixels,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

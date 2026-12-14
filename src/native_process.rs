@@ -4,7 +4,7 @@
 // Unit tests exercise the in-process backend; the built binary verifies supervision.
 #![cfg_attr(test, allow(dead_code))]
 use crate::model::{LoadedDocument, PageLink, PageTextChar, PdfNavigation, RenderedPage};
-use crate::pdf_backend::{NativePdfEngine, RenderQuality, VisionPage};
+use crate::pdf_backend::{MAX_PAGE_PIXELS, NativePdfEngine, RenderQuality, VisionPage};
 use anyhow::{Result, anyhow};
 use crossbeam_channel::{Sender, bounded};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,6 @@ use std::time::Duration;
 
 const MAX_REQUEST: usize = 128 * 1024;
 const MAX_METADATA: usize = 64 * 1024 * 1024;
-const MAX_PIXELS: usize = 16_000_000;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 const INTERACTIVE_DEADLINE: Duration = Duration::from_secs(10);
 const OPENING_PREVIEW_DEADLINE: Duration = Duration::from_secs(2);
@@ -35,6 +34,12 @@ enum WorkerLane {
     Interactive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageOutput {
+    Bytes,
+    Display,
+}
+
 impl WorkerLane {
     fn client(self) -> &'static OnceLock<Mutex<Option<ProcessClient>>> {
         match self {
@@ -46,6 +51,22 @@ impl WorkerLane {
         match self {
             Self::Batch => &BATCH_CHILD,
             Self::Interactive => &INTERACTIVE_CHILD,
+        }
+    }
+
+    fn page_output(self, request: &Request) -> PageOutput {
+        // Thumbnails use the batch worker but go straight to egui, just like
+        // interactive pages. Keep print and export buffers byte-addressable.
+        match (self, request) {
+            (Self::Interactive, _)
+            | (
+                _,
+                Request::Render {
+                    quality: RenderQuality::Fast,
+                    ..
+                },
+            ) => PageOutput::Display,
+            _ => PageOutput::Bytes,
         }
     }
 }
@@ -181,8 +202,7 @@ impl ProcessClient {
                         input.flush()?;
                         let mut response: Result<Response, String> =
                             read_json(&mut output, MAX_METADATA)?;
-                        let blob = read_frame(&mut output, MAX_PIXELS * 4)?;
-                        assign_payload(&mut response, blob)?;
+                        read_payload(&mut output, &mut response, lane.page_output(&job.request))?;
                         Ok(response)
                     })();
                     let failed = result.is_err();
@@ -518,7 +538,7 @@ impl PdfEngine {
             destination,
             rendered.width as u32,
             rendered.height as u32,
-            rendered.rgba,
+            rendered.rgba.into_bytes(),
         )
     }
     pub fn close_document(&self, path: &Path) {
@@ -711,7 +731,7 @@ pub fn run_worker() -> io::Result<()> {
             Ok(Response::Characters { .. }) => characters.as_deref().unwrap_or_default(),
             _ => &[],
         };
-        write_frame(&mut output, blob, MAX_PIXELS * 4)?;
+        write_frame(&mut output, blob, MAX_PAGE_PIXELS * 4)?;
         output.flush()?;
     }
 }
@@ -800,29 +820,39 @@ fn execute(engine: &NativePdfEngine, request: Request) -> Result<Response> {
 fn pixel_bytes(width: usize, height: usize, channels: usize) -> io::Result<usize> {
     width
         .checked_mul(height)
-        .filter(|pixels| *pixels > 0 && *pixels <= MAX_PIXELS)
+        .filter(|pixels| *pixels > 0 && *pixels <= MAX_PAGE_PIXELS)
         .and_then(|pixels| pixels.checked_mul(channels))
         .ok_or_else(|| io::Error::other("PDF raster exceeds the pixel limit"))
 }
 
-fn assign_payload(response: &mut Result<Response, String>, blob: Vec<u8>) -> io::Result<()> {
+fn read_payload(
+    input: &mut impl Read,
+    response: &mut Result<Response, String>,
+    output: PageOutput,
+) -> io::Result<()> {
+    let len = read_frame_length(input, MAX_PAGE_PIXELS * 4)?;
     match response {
         Ok(Response::Page(page)) => {
-            if pixel_bytes(page.width, page.height, 4)? != blob.len() {
+            if pixel_bytes(page.width, page.height, 4)? != len {
                 return Err(io::Error::other("Invalid PDF raster length"));
             }
-            page.rgba = blob;
+            page.rgba = match output {
+                PageOutput::Display => {
+                    crate::page_pixels::PagePixels::read_display(input, len / 4)?
+                }
+                PageOutput::Bytes => read_bytes(input, len)?.into(),
+            };
         }
         Ok(Response::Vision(page)) => {
-            if pixel_bytes(page.width, page.height, 3)? != blob.len() {
+            if pixel_bytes(page.width, page.height, 3)? != len {
                 return Err(io::Error::other("Invalid analysis raster length"));
             }
-            page.rgb = blob;
+            page.rgb = read_bytes(input, len)?;
         }
         Ok(Response::Characters { chars }) => {
-            *chars = crate::page_text_codec::decode(&blob)?;
+            *chars = crate::page_text_codec::decode(&read_bytes(input, len)?)?;
         }
-        _ if !blob.is_empty() => return Err(io::Error::other("Unexpected PDF worker payload")),
+        _ if len != 0 => return Err(io::Error::other("Unexpected PDF worker payload")),
         _ => {}
     }
     Ok(())
@@ -844,6 +874,10 @@ fn write_frame(output: &mut impl Write, bytes: &[u8], limit: usize) -> io::Resul
     output.write_all(bytes)
 }
 fn read_frame(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let length = read_frame_length(input, limit)?;
+    read_bytes(input, length)
+}
+fn read_frame_length(input: &mut impl Read, limit: usize) -> io::Result<usize> {
     let mut length = [0u8; 4];
     input.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
@@ -852,14 +886,99 @@ fn read_frame(input: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
             "PDF worker frame exceeds the supported size",
         ));
     }
+    Ok(length)
+}
+fn read_bytes(input: &mut impl Read, length: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; length];
     input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
 #[cfg(test)]
-mod character_transport_tests {
+mod transport_tests {
     use super::*;
+
+    fn assign_payload(response: &mut Result<Response, String>, blob: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, blob, MAX_PAGE_PIXELS * 4)?;
+        read_payload(&mut frame.as_slice(), response, PageOutput::Bytes)
+    }
+
+    fn page(width: usize, height: usize) -> Result<Response, String> {
+        Ok(Response::Page(RenderedPage {
+            page_index: 0,
+            width,
+            height,
+            rgba: Default::default(),
+        }))
+    }
+
+    #[test]
+    fn thumbnail_and_reader_rasters_use_the_display_buffer() {
+        let render = |quality| Request::Render {
+            path: PathBuf::from("sample.pdf"),
+            page: 0,
+            zoom: 1.0,
+            quality,
+            editor: false,
+        };
+        for quality in [RenderQuality::Fast, RenderQuality::Crisp] {
+            assert_eq!(
+                WorkerLane::Interactive.page_output(&render(quality)),
+                PageOutput::Display
+            );
+        }
+        assert_eq!(
+            WorkerLane::Batch.page_output(&render(RenderQuality::Fast)),
+            PageOutput::Display
+        );
+        for quality in [RenderQuality::Crisp, RenderQuality::Print] {
+            assert_eq!(
+                WorkerLane::Batch.page_output(&render(quality)),
+                PageOutput::Bytes
+            );
+        }
+    }
+
+    #[test]
+    fn raster_frames_are_checked_before_reading_and_keep_the_same_bytes() {
+        let bytes = [1, 2, 3, 0, 4, 5, 6, 207];
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &bytes, MAX_PAGE_PIXELS * 4).unwrap();
+        for output in [PageOutput::Display, PageOutput::Bytes] {
+            for (w, h) in [(0, 1), (2, 2), (usize::MAX, 2), (MAX_PAGE_PIXELS + 1, 1)] {
+                let mut input = frame.as_slice();
+                assert!(read_payload(&mut input, &mut page(w, h), output).is_err());
+                assert_eq!(input, bytes);
+            }
+            let mut truncated = &frame[..frame.len() - 1];
+            assert!(read_payload(&mut truncated, &mut page(2, 1), output).is_err());
+            let prefix = ((MAX_PAGE_PIXELS * 4 + 1) as u32).to_le_bytes();
+            let mut oversized = prefix.as_slice();
+            assert!(read_payload(&mut oversized, &mut page(2, 1), output).is_err());
+
+            let mut response = page(2, 1);
+            let mut input = frame.as_slice();
+            read_payload(&mut input, &mut response, output).unwrap();
+            assert!(input.is_empty());
+            let Ok(Response::Page(page)) = response else {
+                panic!("wrong response")
+            };
+            assert_eq!(page.rgba.as_slice(), bytes);
+            let original = page.rgba.as_slice().as_ptr();
+            if output == PageOutput::Display {
+                let prepared = crate::render_worker::PreparedPage::try_from(page).unwrap();
+                assert_eq!(prepared.image.pixels.as_ptr().cast::<u8>(), original);
+                assert_eq!(
+                    prepared.image,
+                    egui::ColorImage::from_rgba_unmultiplied([2, 1], &bytes)
+                );
+            } else {
+                let exported = page.rgba.into_bytes();
+                assert_eq!(exported.as_ptr(), original);
+            }
+        }
+    }
 
     #[test]
     fn response_metadata_never_contains_character_data() {
@@ -883,12 +1002,12 @@ mod character_transport_tests {
         }];
         let encoded = crate::page_text_codec::encode(&original).unwrap();
         let mut response = Ok(Response::Characters { chars: Vec::new() });
-        assign_payload(&mut response, encoded.clone()).unwrap();
+        assign_payload(&mut response, &encoded).unwrap();
         let Ok(Response::Characters { chars }) = response else { panic!("wrong response") };
         assert_eq!((chars[0].ch, chars[0].rect, chars[0].font_size, chars[0].bold, chars[0].italic),
                    (original[0].ch, original[0].rect, original[0].font_size, original[0].bold, original[0].italic));
         let mut response = Ok(Response::Characters { chars: Vec::new() });
-        assert!(assign_payload(&mut response, encoded[..encoded.len() - 1].to_vec()).is_err());
-        assert!(assign_payload(&mut Ok(Response::Ready), encoded).is_err());
+        assert!(assign_payload(&mut response, &encoded[..encoded.len() - 1]).is_err());
+        assert!(assign_payload(&mut Ok(Response::Ready), &encoded).is_err());
     }
 }

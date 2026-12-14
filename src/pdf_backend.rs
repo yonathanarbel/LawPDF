@@ -29,6 +29,8 @@ pub use crate::native_process::PdfEngine;
 #[cfg(test)]
 pub type PdfEngine = NativePdfEngine;
 
+pub(crate) const MAX_PAGE_PIXELS: usize = 16_000_000;
+
 pub struct NativePdfEngine {
     pdfium: &'static Pdfium,
     open_documents: RefCell<VecDeque<OpenPdfDocument>>,
@@ -440,30 +442,8 @@ impl NativePdfEngine {
                 .get(page_index as u16)
                 .with_context(|| format!("failed to read page {}", page_index + 1))?;
 
-            let width = page.width().value;
-            let height = page.height().value;
-            anyhow::ensure!(
-                width.is_finite()
-                    && height.is_finite()
-                    && width > 0.0
-                    && height > 0.0
-                    && zoom.is_finite()
-                    && zoom > 0.0,
-                "This page has invalid dimensions."
-            );
-            // Limit both axes and the full raster allocation, including unusually
-            // tall pages. A width-only cap permits enormous native allocations.
-            let limit_by_area = (16_000_000.0_f32 * width / height).sqrt();
-            let limit_by_height = 8192.0 * width / height;
-            let target_width = (width * zoom)
-                .round()
-                .min(8192.0)
-                .min(limit_by_area)
-                .min(limit_by_height)
-                .max(1.0) as i32;
             let config = match quality {
                 RenderQuality::Crisp | RenderQuality::Print => PdfRenderConfig::new()
-                    .set_target_width(target_width)
                     .render_form_data(true)
                     .use_lcd_text_rendering(quality != RenderQuality::Print)
                     .use_print_quality(quality == RenderQuality::Print)
@@ -471,7 +451,6 @@ impl NativePdfEngine {
                     .set_path_smoothing(true)
                     .set_image_smoothing(true),
                 RenderQuality::Fast => PdfRenderConfig::new()
-                    .set_target_width(target_width)
                     .render_form_data(true)
                     .use_lcd_text_rendering(false)
                     .set_text_smoothing(false)
@@ -497,34 +476,11 @@ impl NativePdfEngine {
                 }
             }
             let render_started = std::time::Instant::now();
-            let bitmap = page.render_with_config(&config);
+            let rendered = render_rgba(&page, page_index, config, zoom);
             hidden.restore()?;
-            let bitmap =
-                bitmap.with_context(|| format!("failed to render page {}", page_index + 1))?;
-
-            #[cfg(feature = "bench-image-conversion")]
-            let (width, height, rgba) = {
-                let image = bitmap.as_image().to_rgba8();
-                let (width, height) = image.dimensions();
-                (width, height, image.into_raw())
-            };
-
-            #[cfg(not(feature = "bench-image-conversion"))]
-            let (width, height, rgba) = (
-                bitmap.width() as u32,
-                bitmap.height() as u32,
-                bitmap.as_rgba_bytes(),
-            );
-
-            Ok((
-                RenderedPage {
-                    page_index,
-                    width: width as usize,
-                    height: height as usize,
-                    rgba,
-                },
-                render_started.elapsed(),
-            ))
+            let rendered =
+                rendered.with_context(|| format!("failed to render page {}", page_index + 1))?;
+            Ok((rendered, render_started.elapsed()))
         })?;
         // A scanned sample rendered in roughly 24 ms before channel
         // normalization and benefited from cache hits on this machine.
@@ -590,7 +546,7 @@ impl NativePdfEngine {
             destination,
             rendered.width as u32,
             rendered.height as u32,
-            rendered.rgba,
+            rendered.rgba.into_bytes(),
         )
     }
 
@@ -647,6 +603,88 @@ impl NativePdfEngine {
             .ok_or_else(|| anyhow!("internal PDF cache is empty"))?;
         operation(open_document)
     }
+}
+
+/// Use the same width-driven rounding as PdfRenderConfig::set_target_width.
+/// Check both axes again after rounding, before requesting a native bitmap.
+fn raster_dimensions(width: f32, height: f32, zoom: f32) -> Result<(i32, i32)> {
+    anyhow::ensure!(
+        [width, height, zoom]
+            .into_iter()
+            .all(|n| n.is_finite() && n > 0.0),
+        "This page has invalid dimensions."
+    );
+    let limit_by_area = (MAX_PAGE_PIXELS as f32 * width / height).sqrt();
+    let limit_by_height = 8192.0 * width / height;
+    let w = (width * zoom)
+        .round()
+        .min(limit_by_area)
+        .min(limit_by_height)
+        .clamp(1.0, 8192.0) as i32;
+    let h = (height * (w as f32 / width)).round() as i32;
+    anyhow::ensure!(
+        (1..=8192).contains(&h) && (w as usize) * (h as usize) <= MAX_PAGE_PIXELS,
+        "This page exceeds the raster size limit."
+    );
+    Ok((w, h))
+}
+
+fn render_rgba(
+    page: &PdfPage<'_>,
+    page_index: usize,
+    config: PdfRenderConfig,
+    zoom: f32,
+) -> Result<RenderedPage> {
+    let (width, height) = raster_dimensions(page.width().value, page.height().value, zoom)?;
+    let config = config
+        .set_fixed_size(width, height)
+        .set_format(PdfBitmapFormat::BGRA)
+        .set_reverse_byte_order(true);
+    #[cfg(not(feature = "bench-image-conversion"))]
+    let rgba = {
+        let mut bytes = vec![0u8; PdfBitmap::bytes_required_for_size(width, height)];
+        // SAFETY: raster_dimensions bounded both axes and the pixel count.
+        // BGRA has a 4*width stride, already a multiple of four. The bitmap
+        // borrows the entire aligned allocation until it is dropped. Use
+        // the same fixed size for the bitmap and the render, with PDFium
+        // writing the channels in RGBA order directly into the outgoing buffer.
+        let external = bytes.as_ptr().cast::<u32>().is_aligned() && {
+            match unsafe {
+                PdfBitmap::from_bytes(
+                    width,
+                    height,
+                    PdfBitmapFormat::BGRA,
+                    &mut bytes,
+                    page.bindings(),
+                )
+            } {
+                Ok(mut bitmap) => {
+                    page.render_into_bitmap_with_config(&mut bitmap, &config)?;
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        if external {
+            bytes
+        } else {
+            // Some PDFium builds may decline an external buffer.
+            drop(bytes);
+            page.render_with_config(&config)?.as_rgba_bytes()
+        }
+    };
+    #[cfg(feature = "bench-image-conversion")]
+    let rgba = page
+        .render_with_config(&config)?
+        .as_image()
+        .to_rgba8()
+        .into_raw();
+    Ok(RenderedPage {
+        page_index,
+        width: width as usize,
+        height: height as usize,
+        rgba: rgba.into(),
+    })
 }
 
 fn editor_annotation_indices(path: &Path) -> Result<HashMap<usize, Vec<usize>>> {
@@ -3160,6 +3198,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raster_size_is_bounded_even_for_extreme_aspect_ratios() {
+        assert_eq!(
+            raster_dimensions(612.0, 792.0, 3.125).unwrap(),
+            (1913, 2476)
+        );
+        assert_eq!(
+            raster_dimensions(500.0, 500.0, 100.0).unwrap(),
+            (4000, 4000)
+        );
+        for (width, height, zoom) in [
+            (0., 10., 1.),
+            (10., -1., 1.),
+            (f32::NAN, 1., 1.),
+            (1., f32::INFINITY, 1.),
+            (10., 20., f32::NAN),
+            (1., 1e9, 1.),
+        ] {
+            assert!(raster_dimensions(width, height, zoom).is_err());
+        }
+    }
+
+    #[test]
+    fn worker_pixels_match_pdfium_owned_bitmaps() {
+        let directory = tempfile::tempdir().unwrap();
+        let engine = NativePdfEngine::new().unwrap();
+        let input = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ocr/scanned-law-review-sample.pdf");
+        for rotation in [0, 90, 180, 270] {
+            let path = directory.path().join(format!("rotated-{rotation}.pdf"));
+            let mut pdf = Document::load(&input).unwrap();
+            let id = pdf.get_pages()[&1];
+            let dict = pdf.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+            dict.set("Rotate", Object::Integer(rotation));
+            if rotation == 180 {
+                dict.set(
+                    "CropBox",
+                    Object::Array(
+                        [17, 26, 577, 721]
+                            .into_iter()
+                            .map(Object::Integer)
+                            .collect(),
+                    ),
+                );
+            }
+            pdf.save(&path).unwrap();
+            engine
+                .with_open_document(&path, |document| {
+                    let page = document.pages().get(0)?;
+                    for zoom in [0.33, 1.25] {
+                        let width = (page.width().value * zoom).round() as i32;
+                        let baseline = page
+                            .render_with_config(&PdfRenderConfig::new().set_target_width(width))?;
+                        let actual = render_rgba(&page, 0, PdfRenderConfig::new(), zoom)?;
+                        assert_eq!(
+                            (actual.width, actual.height),
+                            (baseline.width() as usize, baseline.height() as usize)
+                        );
+                        assert!(
+                            actual.rgba.as_slice() == baseline.as_rgba_bytes(),
+                            "rotation {rotation} at {zoom}"
+                        );
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn ocr_text_layer_uses_win_ansi_codes_for_legal_symbols() {
         let content = ocr_text_content(
             "See Restatement \u{a7} 79 \u{2014} \u{201c}bargained\u{201d} \u{2019}49 \u{3b1}",
@@ -3601,7 +3708,7 @@ mod tests {
                     barrier.wait();
                     for zoom in [0.25, 0.3, 0.35] {
                         let page = engine.render_page(source, 0, zoom).unwrap();
-                        assert!(!page.rgba.is_empty());
+                        assert!(!page.rgba.as_slice().is_empty());
                         engine.close_document(source);
                     }
                     // Leave a native document cached so Drop is exercised while
@@ -3636,7 +3743,13 @@ mod tests {
         // Force an uncached full render after the editor render: hidden flags
         // must not leak into subsequent exports from the same native document.
         let full_again = engine.render_page(&source, 0, 0.51).unwrap();
-        assert!(full_again.rgba.chunks_exact(4).any(|p| p[0] != p[2]));
+        assert!(
+            full_again
+                .rgba
+                .as_slice()
+                .chunks_exact(4)
+                .any(|p| p[0] != p[2])
+        );
         engine.close_document(&source);
         fs::remove_file(source).unwrap();
     }

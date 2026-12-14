@@ -441,9 +441,12 @@ pub fn render_sheet(
             .render_page_internal(&prepared.path, *page_index, dpi / 72.0 * scale,
                 crate::pdf_backend::RenderQuality::Print, false)
             .map_err(|error| format!("Could not render page {}: {error:#}", page_index + 1))?;
-        let page_image =
-            RgbaImage::from_raw(rendered.width as u32, rendered.height as u32, rendered.rgba)
-                .ok_or_else(|| "The PDF renderer returned an invalid image.".to_owned())?;
+        let page_image = RgbaImage::from_raw(
+            rendered.width as u32,
+            rendered.height as u32,
+            rendered.rgba.into_bytes(),
+        )
+        .ok_or_else(|| "The PDF renderer returned an invalid image.".to_owned())?;
         compose_page(&mut sheet, &page_image, cell, placement, dpi);
     }
     if options.grayscale {

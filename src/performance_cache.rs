@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::Read;
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
+use image::codecs::png::{CompressionType, FilterType, PngDecoder, PngEncoder};
+use image::{ColorType, ExtendedColorType, ImageDecoder, ImageEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -36,7 +36,8 @@ fn render_write_queue() -> Option<&'static crossbeam_channel::Sender<PendingRend
                 .name("pdf-render-cache".into())
                 .spawn(move || {
                     while let Ok(write) = receiver.recv() {
-                        write_rendered_page(&write.path, write.root.as_deref(), &write.page);
+                        let _ =
+                            write_rendered_page(&write.path, write.root.as_deref(), &write.page);
                     }
                 })
                 .ok()?;
@@ -189,16 +190,27 @@ impl PerformanceCache {
     }
 
     pub(crate) fn load_rendered_page_at(path: &Path, page_index: usize) -> Option<RenderedPage> {
-        let bytes = fs::read(path).ok()?;
-        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-            .ok()?
-            .to_rgba8();
-        let (width, height) = image.dimensions();
+        // Decode from the file without staging the entire compressed PNG in memory.
+        let input = BufReader::with_capacity(64 * 1024, fs::File::open(path).ok()?);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some((crate::pdf_backend::MAX_PAGE_PIXELS * 4) as u64);
+        let decoder = PngDecoder::with_limits(input, limits).ok()?;
+        let (width, height) = decoder.dimensions();
+        // Both existing and new cache entries contain straight 8-bit RGBA.
+        if decoder.color_type() != ColorType::Rgba8
+            || decoder.total_bytes() > (crate::pdf_backend::MAX_PAGE_PIXELS * 4) as u64
+        {
+            return None;
+        }
+        let mut rgba = vec![0; decoder.total_bytes() as usize];
+        decoder.read_image(&mut rgba).ok()?;
         Some(RenderedPage {
             page_index,
             width: width as usize,
             height: height as usize,
-            rgba: image.into_raw(),
+            rgba: rgba.into(),
         })
     }
 
@@ -213,7 +225,7 @@ impl PerformanceCache {
         let Some(path) = self.render_path(source, rendered.page_index, render_scale, fast) else {
             return;
         };
-        write_rendered_page(&path, self.root.as_deref(), rendered);
+        write_rendered_page(&path, self.root.as_deref(), rendered).unwrap();
     }
 
     /// Queue a slow render without blocking on PNG encoding or directory scans.
@@ -276,26 +288,38 @@ impl PerformanceCache {
     }
 }
 
-fn write_rendered_page(path: &Path, root: Option<&Path>, rendered: &RenderedPage) {
-    let mut png = Vec::new();
-    let result =
-        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+fn write_rendered_page(
+    path: &Path,
+    root: Option<&Path>,
+    rendered: &RenderedPage,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("cache path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        // Up takes a single pass over each row. This avoids trying several
+        // predictors per row while the next page is already being rendered.
+        let mut out = BufWriter::new(temp.as_file_mut());
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Up)
             .write_image(
-                &rendered.rgba,
+                rendered.rgba.as_slice(),
                 rendered.width as u32,
                 rendered.height as u32,
                 ExtendedColorType::Rgba8,
-            );
-    if result.is_ok() && write_atomic(path, &png).is_ok() {
-        if let Some(parent) = path.parent() {
-            prune_render_directory(parent, 384 * 1024 * 1024);
-        }
-        if RENDER_WRITES.fetch_add(1, Ordering::Relaxed) % 16 == 0
-            && let Some(root) = root
-        {
-            prune_render_tree(&root.join("render"), 1024 * 1024 * 1024);
-        }
+            )
+            .map_err(io::Error::other)?;
+        out.flush()?;
     }
+    temp.persist(path).map_err(|error| error.error)?;
+    prune_render_directory(parent, 384 * 1024 * 1024);
+    if RENDER_WRITES.fetch_add(1, Ordering::Relaxed) % 16 == 0
+        && let Some(root) = root
+    {
+        prune_render_tree(&root.join("render"), 1024 * 1024 * 1024);
+    }
+    Ok(())
 }
 
 fn cache_root() -> Option<PathBuf> {
@@ -577,7 +601,7 @@ mod tests {
             page_index: 1,
             width: 2,
             height: 1,
-            rgba: vec![255, 0, 0, 255, 0, 0, 255, 128],
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 128].into(),
         };
         cache.save_rendered_page(&source, &page, 1.25, true);
 
@@ -587,13 +611,72 @@ mod tests {
     }
 
     #[test]
+    fn old_png_entries_and_updated_rows_are_lossless() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        let mut bytes = vec![255, 0, 0, 0, 54, 25, 30, 95, 55, 255, 1, 0, 255, 0, 0, 255];
+        let mut previous = Vec::new();
+        PngEncoder::new_with_quality(&mut previous, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(&bytes, 2, 2, ExtendedColorType::Rgba8)
+            .unwrap();
+        fs::write(&path, &previous).unwrap();
+        let load = || PerformanceCache::load_rendered_page_at(&path, 4);
+        assert_eq!(load().unwrap().rgba.as_slice(), bytes);
+        bytes[8] = 192;
+        let page = RenderedPage {
+            page_index: 4,
+            width: 2,
+            height: 2,
+            rgba: bytes.into(),
+        };
+        write_rendered_page(&path, None, &page).unwrap();
+        assert_eq!(load().unwrap().rgba, page.rgba);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::write(&path, &previous[..previous.len() / 2]).unwrap();
+        assert!(load().is_none());
+    }
+
+    #[test]
+    fn oversized_or_non_rgba_png_is_a_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.png");
+        for (width, color, size) in [
+            (8193, ExtendedColorType::Rgba8, 8193 * 4),
+            (2, ExtendedColorType::Rgb8, 6),
+        ] {
+            let mut png = Vec::new();
+            PngEncoder::new(&mut png)
+                .write_image(&vec![255; size], width, 1, color)
+                .unwrap();
+            fs::write(&path, png).unwrap();
+            assert!(PerformanceCache::load_rendered_page_at(&path, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn failed_png_replacement_cleans_temporary_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("occupied");
+        fs::create_dir(&destination).unwrap();
+        let page = RenderedPage {
+            page_index: 0,
+            width: 1,
+            height: 1,
+            rgba: vec![255; 4].into(),
+        };
+        assert!(write_rendered_page(&destination, None, &page).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn background_render_write_keeps_its_original_source_revision() {
         let (root, source, cache) = test_cache("async-render");
         let page = RenderedPage {
             page_index: 0,
             width: 2,
             height: 1,
-            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255].into(),
         };
         let old_path = cache.render_path(&source, 0, 2.0, false).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

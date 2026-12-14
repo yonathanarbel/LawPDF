@@ -32,7 +32,7 @@ mod tests {
             page_index: 0,
             width: 2,
             height: 2,
-            rgba: vec![255; 16],
+            rgba: vec![255; 16].into(),
         })
         .unwrap()
     }
@@ -275,7 +275,7 @@ mod tests {
                     page_index: 0,
                     width: 2,
                     height: 2,
-                    rgba: vec![0; 3]
+                    rgba: vec![0; 3].into()
                 })
                 .is_err()
             );
