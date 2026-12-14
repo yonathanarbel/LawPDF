@@ -1,0 +1,11 @@
+{
+  "version": "0.2.96",
+  "commit": "76fca7009f3aa3254d0e2ba9b3233177c29d6b7e",
+  "release_id": 481499032,
+  "manifest_sha256": "d01448a2e6888fad6de0892c046afb6ff423e5a0b53ba9799f9beb4ed787fbdf",
+  "required_runs": [
+    49265403147,
+    49265352471,
+    49265406556
+  ]
+}
