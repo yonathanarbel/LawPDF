@@ -11,12 +11,32 @@ John Arbel. Microsoft assigned Store ID `9MZXSP0C423F` and package identity
 `JohnArbel.LawPDF_byt1cn7x1mmx2`. The exact manifest identity is recorded in
 `packaging/microsoft-store/identity.json`.
 
-On December 28, 2026 the [public US Store listing](https://apps.microsoft.com/detail/9MZXSP0C423F)
-and Microsoft catalog still offered 0.2.42 (package `1.2.42.0`). The latest
+**[LawPDF 0.2.98](releases/v0.2.98.md) is available from the
+[Microsoft Store](https://apps.microsoft.com/detail/9MZXSP0C423F)** as x64
+package `1.2.98.0`. The [Hebrew guide](HEBREW.md) includes a text PDF and a
+scan of the same page for trying Find and local OCR on a new PC.
+
+On December 28, 2026, at 20:29 UTC, the US and Israeli catalogs still offered
+0.2.42 (package `1.2.42.0`). The latest
 [direct release](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.97)
-at that check was 0.2.97. The [0.2.98 update](releases/v0.2.98.md) uses
-package `1.2.98.0`. Check Partner Center and the published catalog separately
-to confirm submission, certification and availability.
+was 0.2.97. Submission 5 entered certification at 20:35 UTC with automatic
+publication on approval. At 21:15 UTC the [US catalog](https://displaycatalog.mp.microsoft.com/v7.0/products/9MZXSP0C423F?market=US&languages=en-us)
+and [Israeli catalog](https://displaycatalog.mp.microsoft.com/v7.0/products/9MZXSP0C423F?market=IL&languages=he-il,en-us)
+both listed the same free package and the 0.2.98 release notes. Partner Center
+confirmed submission 5 as the live Store release at 21:16 UTC.
+
+The [Store build](https://github.com/yonathanarbel/LawPDF/actions/runs/52373825334)
+for [commit 988110e](https://github.com/yonathanarbel/LawPDF/commit/988110eb90977740dd09588d116094776d9e9266)
+passed 1,445 tests. A test-signed copy passed installation, version checks,
+Start Menu registration, PDF association, required runtime checks and OCR
+tests on a hosted Windows runner. These checks cover Windows OCR, the bundled
+fallback and a bilingual scan. A fresh public Store install on the owner's
+Windows PC remains unverified.
+
+| Package | SHA-256 |
+| --- | --- |
+| Unsigned MSIX submitted for certification | `18ad9384381dd09879e1e11f86c6065fa6e210e1f450d0e6d169ed840a7ebdc5` |
+| Published MSIX as reported in both Store catalogs | `6a385f2a19c25185221faba5e67b8442fc1cfcdf92aeaf0662e043a1819a7574` |
 
 ## Earlier submissions
 

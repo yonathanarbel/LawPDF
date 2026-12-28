@@ -6,10 +6,15 @@ That's the ambition behind LawPDF: a reader built around how legal scholars actu
 Created by **Professor Yonathan Arbel**, LawPDF is a free, open-source desktop PDF
 reader and annotation editor for Windows, Apple-silicon Macs, and Linux x86_64.
 
-Version 0.2.97 uses less memory to render pages. When you jump ahead in a
-PDF or revisit a cached scan, the page can appear sooner. See the
-[release notes](docs/releases/v0.2.97.md),
-[Linux setup](docs/LINUX.md), and [Windows printing](docs/PRINTING.md).
+The [Microsoft Store edition for Windows](https://apps.microsoft.com/detail/9MZXSP0C423F)
+adds Hebrew search, offline Hebrew and English OCR, and linked scrolling for
+two scans in [version 0.2.98](docs/releases/v0.2.98.md).
+
+[מדריך בעברית לחיפוש ולהשוואת סריקות](docs/HEBREW.md)
+
+The direct downloads are at [version 0.2.97](docs/releases/v0.2.97.md), which
+uses less memory to render pages. See [Linux setup](docs/LINUX.md) and
+[Windows printing](docs/PRINTING.md).
 
 Read the article, follow the footnotes, and keep your place. **Review Mode**
 reconstructs reading flow and footnotes in law review articles, while the original
@@ -34,19 +39,19 @@ Choose the matching result to make that note's button open the source during
 the reading session. Search results are suggestions, not verified matches.
 
 The “world's best” line expresses the creator's vision, not an independently
-tested ranking. **Version 0.2.97 is a public beta.**
+tested ranking. **LawPDF is a public beta.**
 
-**Updating from 0.2.92 or earlier? Install 0.2.97 manually once.**
+**Using a direct download of 0.2.92 or earlier?** Install 0.2.97 manually once.
 The direct Windows and Mac editions of 0.2.94 through 0.2.96 can use the built-in updater.
 Linux updates remain manual. See the [signing key transition](docs/CODE_SIGNING.md#identity-transition-in-0294).
 
 ## Download
 
-[**Download LawPDF for Windows, Mac, or Linux**](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.97)
+[**Windows Store 0.2.98**](https://apps.microsoft.com/detail/9MZXSP0C423F) · [**Direct downloads for Windows, Mac and Linux 0.2.97**](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.97)
 
 | Platform | Download | Requirements |
 | --- | --- | --- |
-| Windows Store | [Microsoft Store](https://apps.microsoft.com/detail/9MZXSP0C423F) | Microsoft-signed package and Store-managed updates; check the version offered while updates await certification |
+| Windows Store | [Microsoft Store](https://apps.microsoft.com/detail/9MZXSP0C423F) | Windows 10 build 19041 or later, x64. Microsoft signs the package and manages updates. |
 | Windows installer | [LawPDFSetup-x64.exe](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDFSetup-x64.exe) | For 64-bit Windows. Installation may require administrator approval. |
 | Windows portable | [LawPDF-windows-portable-x64.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDF-windows-portable-x64.zip) | Extract the entire ZIP, then run `lawpdf.exe` |
 | Mac | [LawPDF-macos.zip](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/LawPDF-macos.zip) | Requires an Apple silicon Mac (M-series) with macOS 13 or later. |
@@ -57,9 +62,11 @@ Keep a backup of important PDFs while trying the beta.
 
 ### Windows installation
 
-Prefer the Microsoft Store edition for Microsoft-signed installation and
-automatic Store updates. The Store edition follows a separate release process;
-check the version offered there. A GitHub release does not establish Store availability.
+In the Store edition, open **More** (⋯) to check the app version. The
+[0.2.98 update](docs/releases/v0.2.98.md) replaces the earlier 0.2.42 Store
+edition. If you still see the older version, [check for updates in Microsoft
+Store](https://support.microsoft.com/en-us/accounts-billing/get-updates-for-apps-and-games-in-microsoft-store)
+and reopen LawPDF.
 
 For direct downloads, run the installer or choose the portable ZIP.
 These direct-download packages are not publisher-signed, so Windows may show an unknown-publisher
@@ -152,11 +159,13 @@ keyring. See [Linux setup](docs/LINUX.md) for details.
 
 ## What to expect from this beta
 
-In a four-PDF test on an Apple M1, median page preparation time fell 22–26%
+In the 0.2.97 four-PDF test on an Apple M1, median page preparation time fell 22–26%
 at two high-resolution settings. Steady scrolling changed little. Performance
 varies with the PDF and your hardware.
 OCR may still miss superscripts in scans. Check quotations and citations against
-the original PDF. Publication verifies package checksums, GitHub
+the original PDF. The [Store verification record](docs/MICROSOFT_STORE.md)
+includes public package details and installed OCR tests. For direct downloads,
+publication verifies package checksums, GitHub
 build provenance, the signed update manifest, and exact Windows installation
 evidence. See the [release verification](docs/releases/v0.2.97.md) and downloadable
 [artifact record](https://github.com/yonathanarbel/LawPDF/releases/download/v0.2.97/RELEASE-VERIFICATION.json).
@@ -168,7 +177,7 @@ performance, and signed-update replacement/recovery still need more testing.
 Reading reconstruction can make mistakes: verify quotations and citations
 against the original PDF, and keep backups of important work.
 
-Windows and Mac automatic updates require a manifest signed by LawPDF's pinned
+Direct Windows and Mac updates require a manifest signed by LawPDF's pinned
 release key plus matching package sizes and SHA-256 hashes. Linux updates use
 the manual download route, with package checksums and GitHub build provenance. This is separate from Windows publisher
 signing and Apple notarization. Until the complete automatic-update path is
@@ -202,5 +211,6 @@ The Linux and imported-comment foundations adapt Sarah Lawsky's MIT-licensed
 LawPDF fork; see [Contributors](CONTRIBUTORS.md). Bundled third-party components
 and models are credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 Technical evidence and remaining qualification work are documented in
-[the current release evidence](docs/releases/v0.2.97.md)
+[the Store verification record](docs/MICROSOFT_STORE.md),
+[the direct release evidence](docs/releases/v0.2.97.md)
 and [release procedure](docs/RELEASING.md).
