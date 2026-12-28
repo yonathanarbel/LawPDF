@@ -281,8 +281,12 @@ impl PdfEditorApp {
                 .unwrap()
                 .1
         };
-        // Ignore a movement we sent ourselves. Resizing or zooming changes
-        // both viewport origins even when the user has not scrolled.
+        // If the user jumps in the other pane before it applies our last
+        // linked scroll, their new destination wins, including during resize.
+        let jump = epochs
+            .iter()
+            .position(|&epoch| epoch == self.document_epoch)
+            .filter(|&i| before[i].scroll_target_page.is_some());
         for source in [0, 1] {
             let dest = 1 - source;
             let (Some(old), Some(now), Some(other)) = (
@@ -292,11 +296,13 @@ impl PdfEditorApp {
             ) else {
                 continue;
             };
-            if before[source].linked_position.is_some()
-                || (old.width - now.width).abs() > 0.1
-                || (old.size - now.size).length_sq() > 0.1
-                || (old.offset.y - now.offset.y).abs() < 0.1
-            {
+            // Ignore movements we sent ourselves. Resizing or zooming
+            // changes both viewport origins without a user scroll.
+            let manual_scroll = before[source].linked_position.is_none()
+                && (old.width - now.width).abs() <= 0.1
+                && (old.size - now.size).length_sq() <= 0.1
+                && (old.offset.y - now.offset.y).abs() >= 0.1;
+            if !jump.map_or(manual_scroll, |i| i == source) {
                 continue;
             }
             let doc = &self.sbs_layouts[&epochs[source]];

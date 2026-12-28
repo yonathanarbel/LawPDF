@@ -437,6 +437,30 @@ fn linked_scroll_preserves_the_aligned_page_offset_and_unlinks_cleanly() {
 }
 
 #[test]
+fn a_new_jump_takes_priority_over_a_pending_link_from_the_other_pane() {
+    let (mut app, ctx, _rx) = pair(48);
+    draw(&mut app, &ctx, 0., 1200., vec![]);
+    app.set_comparison_link(true);
+    app.go_to_page(23);
+    draw(&mut app, &ctx, 0.02, 1200., vec![]);
+    assert!(app.sbs_pane_states[&8].linked_position.is_some());
+    // A second navigation can arrive before the follower gets its next frame.
+    app.focus_sbs_document(8, &ctx);
+    app.go_to_page(30);
+    draw(&mut app, &ctx, 0.04, 1200., vec![]);
+    draw(&mut app, &ctx, 0.06, 1200., vec![]);
+    assert_eq!(app.sbs_pane_states[&7].page_index, 30);
+    assert_eq!(app.sbs_pane_states[&8].page_index, 30);
+    // Resizing or changing zoom with a jump must not suppress it either.
+    app.set_pointer_zoom(1.4);
+    app.go_to_page(15);
+    draw(&mut app, &ctx, 0.08, 950., vec![]);
+    draw(&mut app, &ctx, 0.10, 950., vec![]);
+    assert_eq!(app.sbs_pane_states[&7].page_index, 15);
+    assert_eq!(app.sbs_pane_states[&8].page_index, 15);
+}
+
+#[test]
 fn failed_comparison_pages_wait_for_retry_and_late_replies_are_discarded() {
     let (mut app, ctx, rx) = pair(3);
     let (tx, events) = unbounded();
