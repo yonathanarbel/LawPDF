@@ -275,6 +275,43 @@ pub(crate) fn order_pdf_text(chars: &mut [PageTextChar], baselines: &[u8]) {
                 item.0 = mid;
             }
         }
+        let letter = |i: usize| matches!(line[i].ch, 'א'..='ת');
+        if quarter_turns != 0 {
+            // Some older OCR layers draw glyphs with an upside-down text
+            // matrix over an upright scan. PDFium still returns the letters
+            // of each Hebrew word in reading order. Check the direction of
+            // those runs before trusting the sign of the reported axis.
+            // Do not infer direction from the gaps between separate words.
+            let (mut along, mut against) = (0_usize, 0_usize);
+            for pair in clusters.windows(2) {
+                let [(a, first), (b, second)] = pair else {
+                    continue;
+                };
+                if letter(first.start) && letter(second.start) {
+                    along += usize::from(b < a);
+                    against += usize::from(b > a);
+                }
+            }
+            if against > 2 * along {
+                for (position, _) in &mut clusters {
+                    *position = -*position;
+                }
+            }
+        }
+        // A superscript or a synthesized space can overlap the middle of
+        // another word. Give the letters of an intact word one sorting
+        // position, preserving their physical order and individual boxes.
+        let count = clusters.len();
+        for word in clusters.chunk_by_mut(|a, b| letter(a.1.start) && letter(b.1.start)) {
+            if word.len() < 2 || word.len() == count {
+                continue;
+            }
+            word.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mid = (word[0].0 + word[word.len() - 1].0) * 0.5;
+            for (position, _) in word {
+                *position = mid;
+            }
+        }
         clusters.sort_by(|a, b| a.0.total_cmp(&b.0));
         if clusters.first().unwrap().0 == clusters.last().unwrap().0 {
             continue;
@@ -358,6 +395,65 @@ mod tests {
                 "חקיקה (חוק בתי המשפט) [1984]"
             ]
         );
+    }
+
+    #[test]
+    fn upside_down_ocr_matrices_and_genuinely_rotated_pages_keep_citations() {
+        // The same angle can mean an upright OCR layer or rotated content.
+        // Spaces synthesized by PDFium need not have a glyph box.
+        for (angle, dx, dy) in [
+            (2, 1., 0.),
+            (2, -1., 0.),
+            (1, 0., -1.),
+            (3, 0., 1.),
+            (0, 1., 0.),
+        ] {
+            let mut chars = "25 סעיף"
+                .chars()
+                .zip([10., 20., 30., 70., 60., 50., 40.])
+                .map(|(ch, distance)| {
+                    let x = 100. + distance * dx;
+                    let y = 100. + distance * dy;
+                    PageTextChar {
+                        ch,
+                        rect: (ch != ' ').then(|| PdfRect::new(x, y, x + 8., y + 8.)),
+                        font_size: None,
+                        bold: false,
+                        italic: false,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let original = chars.clone();
+            order_pdf_text(&mut chars, &[angle]);
+            assert_eq!(chars.iter().map(|c| c.ch).collect::<String>(), "סעיף 25");
+            for (glyph, original_index) in chars.iter().zip([3, 4, 5, 6, 2, 0, 1]) {
+                assert_eq!(glyph.rect, original[original_index].rect);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_spaces_and_footnote_markers_do_not_split_words() {
+        for separator in [' ', '*'] {
+            let mut chars = format!("דין{separator}פסק")
+                .chars()
+                .zip([30., 20., 10., 56., 70., 60., 50.])
+                .map(|(ch, x)| PageTextChar {
+                    ch,
+                    rect: Some(PdfRect::new(x, 5., x + 8., 15.)),
+                    font_size: None,
+                    bold: false,
+                    italic: false,
+                })
+                .collect::<Vec<_>>();
+            order_pdf_text(&mut chars, &[0]);
+            assert_eq!(
+                chars.iter().map(|c| c.ch).collect::<String>(),
+                format!("פסק{separator}דין")
+            );
+            assert_eq!(chars[0].rect.unwrap().left, 70.);
+            assert_eq!(chars[2].rect.unwrap().left, 50.);
+        }
     }
 
     #[test]
