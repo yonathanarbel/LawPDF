@@ -29,6 +29,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Build standalone English and Hebrew OCR
+        shell: pwsh
+        run: |
+          $destination = Join-Path $env:RUNNER_TEMP 'lawpdf-ocr'
+          ./scripts/build-windows-ocr.ps1 -Destination $destination
+          "LAWPDF_WINDOWS_OCR_DIR=$destination" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Fetch the pinned Windows native runtime
         shell: pwsh
         run: ./scripts/fetch-catboost-windows.ps1
@@ -54,7 +60,7 @@ jobs:
             $identity=Join-Path $env:RUNNER_TEMP 'lawpdf-validation-identity.json'
             @{
               identity_name='LawPDF.Validation'; publisher='CN=LawPDF CI Validation';
-              publisher_display_name='LawPDF CI Validation'; package_version='1.2.45.0'
+              publisher_display_name='LawPDF CI Validation'
             } | ConvertTo-Json | Set-Content $identity -Encoding utf8
             $args.ValidationOnly=$true
           }

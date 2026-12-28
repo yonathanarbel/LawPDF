@@ -68,9 +68,14 @@ third_party/inno-setup/LICENSE.txt
 
 On-device OCR uses the recognizer included with the operating system:
 `Windows.Media.Ocr` on Windows and the Vision framework on macOS. Neither is
-bundled or redistributed by LawPDF. If the system recognizer is unavailable,
-LawPDF invokes a separately installed `tesseract` executable found on PATH.
-Tesseract is not bundled in the LawPDF release packages.
+bundled or redistributed by LawPDF. Windows packages include a local fallback built from
+[Tesseract](https://github.com/tesseract-ocr/tesseract) and
+[Leptonica](https://github.com/DanBloomberg/leptonica) with the pinned
+Microsoft vcpkg ports in `scripts/build-windows-ocr.ps1`. Their copyright and
+license files, including those of linked dependencies, ship in `ocr/licenses`.
+The English and Hebrew [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast)
+models are distributed under Apache 2.0 with their license in `ocr/tessdata`.
+Other desktop builds can use a separately installed Tesseract.
 
 ## CatBoost Model Evaluation Library
 

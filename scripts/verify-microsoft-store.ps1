@@ -11,6 +11,9 @@ $evidence=Get-Content -LiteralPath $evidencePath -Raw | ConvertFrom-Json
 $unsigned=$evidence.package_path
 if ($evidence.app_version -ne $ExpectedAppVersion) { throw 'Unexpected built app version.' }
 if ((Get-FileHash -LiteralPath $unsigned -Algorithm SHA256).Hash.ToLowerInvariant() -ne $evidence.package_sha256) { throw 'Unsigned package changed after verification.' }
+if ($ExpectedAppVersion -notmatch '^0\.([0-9]+)\.([0-9]+)$' -or $evidence.package_version -ne "1.$($Matches[1]).$($Matches[2]).0") {
+    throw 'The Store package version must track the app version.'
+}
 $signed=Join-Path $env:RUNNER_TEMP 'LawPDF-CI-install-only.msix'
 Copy-Item -LiteralPath $unsigned -Destination $signed
 $cert=New-SelfSignedCertificate -Type Custom -Subject $evidence.publisher -KeyUsage DigitalSignature -FriendlyName 'LawPDF disposable CI validation only' -CertStoreLocation Cert:\CurrentUser\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}')

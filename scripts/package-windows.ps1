@@ -32,6 +32,10 @@ if (Test-Path $portableDir) {
 New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portableDir "fonts") | Out-Null
 
+if ($env:LAWPDF_WINDOWS_OCR_DIR) {
+    Copy-Item -LiteralPath $env:LAWPDF_WINDOWS_OCR_DIR -Destination (Join-Path $portableDir 'ocr') -Recurse
+}
+
 $nativeRuntimeSource = Join-Path $repoRoot "profile-models\lm2-native-catboost-runtime"
 $fastTabRuntimeSource = Join-Path $repoRoot "profile-models\lm2-fasttab-runtime"
 $contextRuntimeSource = Join-Path $repoRoot "profile-models\lm2-context-twopass-runtime"
