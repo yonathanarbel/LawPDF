@@ -27,24 +27,38 @@ pub fn load_ocr_cache(path: &Path, revision: &FileRevision, count: usize) -> Vec
     states
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CachedPage {
+    Legacy(String),
+    Located(OcrPage),
+}
+
 fn replay(log: &Path, states: &mut [OcrPageState]) -> std::io::Result<usize> {
     let file = std::fs::File::open(log)?;
     let mut entries = 0;
     for line in BufReader::new(file).split(b'\n') {
         let line = line?;
-        if let Ok((index, text)) = serde_json::from_slice::<(usize, String)>(&line)
+        if let Ok((index, page)) = serde_json::from_slice::<(usize, CachedPage)>(&line)
             && let Some(slot) = states.get_mut(index)
         {
             // Preserve explicit empty results through compaction so they
             // continue to supersede any old text from the legacy cache.
-            *slot = OcrPageState::Done(text);
+            let mut page = match page {
+                CachedPage::Legacy(text) => OcrPage::from(text),
+                CachedPage::Located(page) => page,
+            };
+            if !page.valid_words() {
+                page.words = Default::default();
+            }
+            *slot = OcrPageState::Done(page);
             entries += 1;
         }
     }
     Ok(entries)
 }
 
-fn append(log: &Path, page: usize, text: &str) -> std::io::Result<()> {
+fn append<T: Serialize + ?Sized>(log: &Path, page: usize, text: &T) -> std::io::Result<()> {
     // A leading separator isolates a torn last record after a crash.
     let mut record = vec![b'\n'];
     serde_json::to_writer(&mut record, &(page, text))?;
@@ -109,6 +123,7 @@ pub fn cached_events(
                     Err(error) if !warned => {
                         warned = true;
                         let _ = destination.send(OcrEvent {
+                            finished: false,
                             document_epoch: event.document_epoch,
                             path: event.path.clone(),
                             page_index: usize::MAX,
@@ -138,13 +153,41 @@ pub fn cached_events(
 mod tests {
     use super::*;
     #[test]
+    fn located_words_survive_compaction_and_damaged_boxes_keep_their_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("ocr.log");
+        let mut page = OcrPage {
+            text: "שלום".into(),
+            bilingual: true,
+            words: vec![
+                crate::model::OcrWord::from_pixels(0..8, [25., 30., 20., 10.], (50., 100.))
+                    .unwrap(),
+            ]
+            .into(),
+        };
+        append(&log, 0, "old").unwrap();
+        append(&log, 0, &page).unwrap();
+        append(&log, 1, "legacy").unwrap();
+        std::sync::Arc::make_mut(&mut page.words)[0].end = 3;
+        append(&log, 2, &page).unwrap();
+        compact(&log, 3).unwrap();
+        let mut states = vec![OcrPageState::Idle; 3];
+        assert_eq!(replay(&log, &mut states).unwrap(), 3);
+        let restored = states[0].page().unwrap();
+        assert!(restored.bilingual && restored.valid_words() && restored.words.len() == 1);
+        assert_eq!(states[1].text(), Some("legacy"));
+        assert_eq!(states[2].text(), Some("שלום"));
+        assert!(states[2].page().unwrap().words.is_empty());
+    }
+
+    #[test]
     fn compacted_empty_result_still_overrides_old_text() {
         let dir = tempfile::tempdir().unwrap();
         let log = log_path(dir.path(), &FileRevision::from_bytes(b"old text"), 1);
         append(&log, 0, "old").unwrap();
         append(&log, 0, "").unwrap();
         compact(&log, 1).unwrap();
-        let mut states = [OcrPageState::Done("legacy".to_owned())];
+        let mut states = [OcrPageState::Done("legacy".into())];
         assert_eq!(replay(&log, &mut states).unwrap(), 1);
         assert!(matches!(&states[0], OcrPageState::Done(text) if text.is_empty()));
     }

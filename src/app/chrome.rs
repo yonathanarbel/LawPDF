@@ -93,7 +93,7 @@ pub(super) fn install_masthead_font(fonts: &mut FontDefinitions) {
     );
     fonts.families.insert(
         FontFamily::Name(MASTHEAD_FONT.into()),
-        vec![MASTHEAD_FONT.to_owned()],
+        vec![MASTHEAD_FONT.to_owned(), "Frank Hebrew".to_owned()],
     );
 }
 
@@ -737,6 +737,20 @@ impl PdfEditorApp {
                         }
                         self.set_sidebar_visible(!already);
                     }
+                    if ui.available_width() > 152.
+                        && (self.local_ocr_jobs.contains_key(&self.document_epoch)
+                            || self.search_state.session.as_ref().is_some_and(|s| {
+                                !s.missing_text.is_empty()
+                                    && s.query == self.search_state.query.trim()
+                            }))
+                    {
+                        let label = if self.local_bilingual() {
+                            "Hebrew OCR"
+                        } else {
+                            "OCR scan"
+                        };
+                        self.draw_local_ocr_button(ui, label);
+                    }
                     let close = ui
                         .add(
                             egui::Button::new(RichText::new("×").size(17.))
@@ -1118,13 +1132,8 @@ impl PdfEditorApp {
         } else {
             None
         };
-        let mut output = egui::TextEdit::singleline(&mut self.search_state.query)
-            .id(id)
-            .hint_text("Find…")
-            .desired_width(width)
-            .interactive(has_document)
-            .margin(Margin::symmetric(8, 5))
-            .show(ui);
+        let mut output =
+            bidi::find_field(ui, &mut self.search_state.query, id, width, has_document);
         ui.ctx()
             .accesskit_node_builder(id, |n| n.set_label("Find in the current view"));
         if focus_request {
@@ -1396,6 +1405,13 @@ impl PdfEditorApp {
         toolbar_icon_menu_button(ui, ToolbarIcon::Overflow, true, "More", |ui| {
             ui.set_min_width(260.0);
             let ocr_active = self.ocr_is_active();
+            if has_document {
+                self.ocr_language_control(ui);
+                if self.draw_local_ocr_button(ui, "Run local OCR") {
+                    ui.close();
+                }
+                self.draw_pair_ocr_button(ui);
+            }
             if ui
                 .add_enabled(
                     has_document && !ocr_active,

@@ -15,12 +15,13 @@ use pdfium_render::prelude::*;
 
 use crate::model::{
     AnnotationKind, DocumentComment, DocumentCommentSource, EditorAnnotation, LoadedDocument,
-    MarkerStyle, PageInfo, PageLink, PageTextChar, PdfNavigation, PdfRect, RenderedPage,
+    MarkerStyle, OcrPage, PageInfo, PageLink, PageTextChar, PdfNavigation, PdfRect, RenderedPage,
 };
 use crate::performance_cache::{CachedDocumentMetadata, PerformanceCache};
 
 mod foreign_annotations;
 mod navigation;
+mod ocr_font;
 mod watermarks;
 pub use foreign_annotations::load_foreign_annotations_checked;
 
@@ -332,13 +333,23 @@ impl NativePdfEngine {
                 .with_context(|| format!("failed to read text on page {}", page_index + 1))?;
 
             let excluded = open.watermarks.excluded(document, page_index, &page, &text_page);
-            if excluded.iter().any(|&skip| skip) {
-                Ok(text_page.chars().iter()
+            let text = if excluded.iter().any(|&skip| skip) {
+                text_page
+                    .chars()
+                    .iter()
                     .filter(|ch| !excluded[ch.index() as usize])
                     .filter_map(|ch| ch.unicode_char().filter(|&c| c != '\0'))
-                    .collect())
+                    .collect::<String>()
             } else {
-                Ok(text_page.all())
+                text_page.all()
+            };
+            if crate::hebrew::contains(&text) {
+                // The same ordering as selection and Find geometry. Avoid font
+                // and style queries here, and keep the Latin fast path intact.
+                let chars = extract_text_chars(&text_page, &excluded, false);
+                Ok(chars.into_iter().map(|c| c.ch).collect())
+            } else {
+                Ok(text)
             }
         })?;
         self.performance_cache
@@ -370,7 +381,7 @@ impl NativePdfEngine {
 
             let geometry = native_page_geometry(&page);
             let excluded = open.watermarks.excluded(document, page_index, &page, &text_page);
-            let mut chars = extract_text_chars(&text_page, &excluded);
+            let mut chars = extract_text_chars(&text_page, &excluded, true);
             for character in &mut chars {
                 character.rect = character.rect.map(|rect| geometry.rect(rect, false));
             }
@@ -820,8 +831,12 @@ fn crop_local_visible_rect(rect: PdfRect, crop_box: PdfRect) -> Option<PdfRect> 
     (right > left && top > bottom).then(|| PdfRect::new(left, bottom, right, top))
 }
 
-fn extract_text_chars(text_page: &PdfPageText<'_>, excluded: &[bool]) -> Vec<PageTextChar> {
-    text_page
+fn extract_text_chars(
+    text_page: &PdfPageText<'_>,
+    excluded: &[bool],
+    style: bool,
+) -> Vec<PageTextChar> {
+    let mut chars = text_page
         .chars()
         .iter()
         .filter(|ch| !excluded.get(ch.index() as usize).copied().unwrap_or(false))
@@ -844,6 +859,15 @@ fn extract_text_chars(text_page: &PdfPageText<'_>, excluded: &[bool]) -> Vec<Pag
                 })
                 .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0);
 
+            if !style {
+                return Some(PageTextChar {
+                    ch,
+                    rect,
+                    font_size: None,
+                    bold: false,
+                    italic: false,
+                });
+            }
             let font_size = {
                 let size = char.scaled_font_size().value;
                 size.is_finite().then_some(size).filter(|size| *size > 0.0)
@@ -866,7 +890,11 @@ fn extract_text_chars(text_page: &PdfPageText<'_>, excluded: &[bool]) -> Vec<Pag
                 italic,
             })
         })
-        .collect()
+        .collect::<Vec<_>>();
+    if chars.iter().any(|c| crate::hebrew::is_hebrew(c.ch)) {
+        crate::hebrew::order_pdf_text(&mut chars);
+    }
+    chars
 }
 
 fn font_weight_is_bold(weight: Option<PdfFontWeight>) -> bool {
@@ -2346,152 +2374,129 @@ pub fn save_with_ocr_text(
     page_sizes: &[(f32, f32)],
     ocr_text: &[String],
 ) -> Result<SaveReport> {
+    let pages = ocr_text
+        .iter()
+        .map(|s| OcrPage::from(s.as_str()))
+        .collect::<Vec<_>>();
+    save_with_ocr_pages(source, destination, page_sizes, &pages)
+}
+
+pub(crate) fn save_with_ocr_pages(
+    source: &Path,
+    destination: &Path,
+    page_sizes: &[(f32, f32)],
+    ocr: &[OcrPage],
+) -> Result<SaveReport> {
+    anyhow::ensure!(
+        !same_file(source, destination),
+        "Choose a different file for the searchable copy."
+    );
+    anyhow::ensure!(
+        ocr.iter().any(|page| !page.trim().is_empty()),
+        "No readable text was found. No copy was saved."
+    );
     let mut document = Document::load(source)
         .with_context(|| format!("failed to load source PDF {}", source.display()))?;
     let report = prepare_rewrite(&mut document, source, destination)?;
-    append_ocr_text_layers(&mut document, page_sizes, ocr_text)?;
+    let pages = document.get_pages();
+    anyhow::ensure!(
+        ocr.len() == pages.len(),
+        "The page count changed during OCR. Reopen the document and try again."
+    );
+    let unicode = ocr
+        .iter()
+        .any(|p| {
+            !p.words.is_empty()
+                || p.chars()
+                    .any(|c| !c.is_control() && c != '?' && win_ansi_byte(c) == b'?')
+        })
+        .then(|| ocr_font::Font::embed(&mut document, ocr))
+        .transpose()?;
+    let font_id = unicode.as_ref().map(|f| f.id).unwrap_or_else(|| document.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+    }));
+    for (index, page) in ocr.iter().enumerate() {
+        if page.trim().is_empty() {
+            continue;
+        }
+        let id = *pages
+            .get(&(index as u32 + 1))
+            .context("Missing OCR source page")?;
+        let size = page_sizes.get(index).copied().unwrap_or((612., 792.));
+        let name = add_ocr_font_resource(&mut document, id, font_id)?;
+        let mut content = if let Some(font) = &unicode {
+            font.content(page, size, pdf_page_geometry(&document, id)?, &name)?
+        } else {
+            legacy_ocr_text_content(page, size, &name)?
+        };
+        // Isolate the layer from transforms and clipping left by the scan.
+        let mut streams = document.get_page_contents(id);
+        if !streams.is_empty() {
+            let save = document.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+            streams.insert(0, save);
+            content.splice(0..0, b"\nQ\n".iter().copied());
+        }
+        streams.push(document.add_object(Stream::new(dictionary! {}, content)));
+        document.get_object_mut(id)?.as_dict_mut()?.set(
+            "Contents",
+            Object::Array(streams.into_iter().map(Object::Reference).collect()),
+        );
+    }
     document.prune_objects();
     document.compress();
     save_document_in_place(&mut document, destination)?;
-
     Ok(report)
 }
 
-fn append_ocr_text_layers(
-    document: &mut Document,
-    page_sizes: &[(f32, f32)],
-    ocr_text: &[String],
-) -> Result<()> {
-    let pages = document.get_pages();
-    let font_id = document.new_object_id();
-    document.objects.insert(
-        font_id,
-        Object::Dictionary(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
-            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
-        }),
-    );
-
-    for (page_index, text) in ocr_text.iter().enumerate() {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let page_number = page_index as u32 + 1;
-        let Some(page_id) = pages.get(&page_number).copied() else {
-            continue;
-        };
-        let page_size = page_sizes
-            .get(page_index)
-            .copied()
-            .unwrap_or((612.0, 792.0));
-        ensure_ocr_font_resource(document, page_id, font_id)?;
-        let content = ocr_text_content(text, page_size)?;
-        let stream_id = document.add_object(Stream::new(dictionary! {}, content));
-        append_page_content_stream(document, page_id, stream_id)?;
-    }
-
-    Ok(())
-}
-
-fn ensure_ocr_font_resource(
+/// Copy inherited resources into this page. Mutating a shared dictionary or
+/// shadowing it with a font-only dictionary can erase scans on other pages.
+fn add_ocr_font_resource(
     document: &mut Document,
     page_id: ObjectId,
-    font_id: ObjectId,
-) -> Result<()> {
-    let resources = {
-        let page = document.get_object_mut(page_id)?.as_dict_mut()?;
-        page.get(b"Resources").ok().cloned()
+    font: ObjectId,
+) -> Result<Vec<u8>> {
+    let mut id = page_id;
+    let mut resources = Dictionary::new();
+    for _ in 0..64 {
+        let page = document.get_dictionary(id)?;
+        if let Ok(obj) = page.get(b"Resources") {
+            resources = document.dereference(obj)?.1.as_dict()?.clone();
+            break;
+        }
+        let Ok(parent) = page.get(b"Parent").and_then(Object::as_reference) else {
+            break;
+        };
+        id = parent;
+    }
+    let mut fonts = match resources.get(b"Font") {
+        Ok(obj) => document.dereference(obj)?.1.as_dict()?.clone(),
+        Err(_) => Dictionary::new(),
     };
-
-    match resources {
-        Some(Object::Reference(resources_id)) => {
-            let font_object = document
-                .get_object(resources_id)?
-                .as_dict()?
-                .get(b"Font")
-                .ok()
-                .cloned();
-            match font_object {
-                Some(Object::Reference(fonts_id)) => {
-                    document
-                        .get_object_mut(fonts_id)?
-                        .as_dict_mut()?
-                        .set("LawPDFOCR", Object::Reference(font_id));
-                }
-                Some(Object::Dictionary(mut fonts)) => {
-                    fonts.set("LawPDFOCR", Object::Reference(font_id));
-                    document
-                        .get_object_mut(resources_id)?
-                        .as_dict_mut()?
-                        .set("Font", Object::Dictionary(fonts));
-                }
-                _ => {
-                    document
-                        .get_object_mut(resources_id)?
-                        .as_dict_mut()?
-                        .set("Font", ocr_font_dictionary(font_id));
-                }
-            }
-        }
-        Some(Object::Dictionary(mut resources)) => {
-            ensure_ocr_font_in_resources(document, &mut resources, font_id)?;
-            document
-                .get_object_mut(page_id)?
-                .as_dict_mut()?
-                .set("Resources", Object::Dictionary(resources));
-        }
-        _ => {
-            document.get_object_mut(page_id)?.as_dict_mut()?.set(
-                "Resources",
-                Object::Dictionary(dictionary! {
-                    "Font" => ocr_font_dictionary(font_id)
-                }),
-            );
-        }
+    let mut name = b"LawPDFOCR".to_vec();
+    let mut suffix = 1;
+    while fonts.has(&name) {
+        name = format!("LawPDFOCR{suffix}").into_bytes();
+        suffix += 1;
     }
-
-    Ok(())
+    fonts.set(name.clone(), font);
+    resources.set("Font", fonts);
+    document
+        .get_object_mut(page_id)?
+        .as_dict_mut()?
+        .set("Resources", resources);
+    Ok(name)
 }
 
-fn ensure_ocr_font_in_resources(
-    document: &mut Document,
-    resources: &mut Dictionary,
-    font_id: ObjectId,
-) -> Result<()> {
-    match resources.get(b"Font").ok().cloned() {
-        Some(Object::Reference(fonts_id)) => {
-            document
-                .get_object_mut(fonts_id)?
-                .as_dict_mut()?
-                .set("LawPDFOCR", Object::Reference(font_id));
-        }
-        Some(Object::Dictionary(mut fonts)) => {
-            fonts.set("LawPDFOCR", Object::Reference(font_id));
-            resources.set("Font", Object::Dictionary(fonts));
-        }
-        _ => {
-            resources.set("Font", ocr_font_dictionary(font_id));
-        }
-    }
-    Ok(())
-}
-
-fn ocr_font_dictionary(font_id: ObjectId) -> Object {
-    Object::Dictionary(dictionary! {
-        "LawPDFOCR" => Object::Reference(font_id)
-    })
-}
-
+#[cfg(test)]
 fn ocr_text_content(text: &str, page_size: (f32, f32)) -> Result<Vec<u8>> {
+    legacy_ocr_text_content(text, page_size, b"LawPDFOCR")
+}
+
+fn legacy_ocr_text_content(text: &str, page_size: (f32, f32), name: &[u8]) -> Result<Vec<u8>> {
     let (_, page_height) = page_size;
     let mut operations = vec![
         Operation::new("BT", vec![]),
-        Operation::new(
-            "Tf",
-            vec![Object::Name(b"LawPDFOCR".to_vec()), Object::Real(8.0)],
-        ),
+        Operation::new("Tf", vec![Object::Name(name.to_vec()), Object::Real(8.0)]),
         Operation::new("TL", vec![Object::Real(9.6)]),
         Operation::new("Tr", vec![Object::Integer(3)]),
         Operation::new(
@@ -3217,6 +3222,23 @@ mod tests {
         ] {
             assert!(raster_dimensions(width, height, zoom).is_err());
         }
+    }
+
+    #[test]
+    fn hebrew_pdf_find_and_selection_use_the_same_logical_letters() {
+        let engine = NativePdfEngine::new().unwrap();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr/hebrew-native.pdf");
+        let text = engine.load_page_text(&path, 0).unwrap();
+        let glyphs = engine.load_page_text_chars(&path, 0).unwrap();
+        assert_eq!(text, glyphs.iter().map(|c| c.ch).collect::<String>());
+        assert!(text.starts_with("בית המשפט העליון"), "{text}");
+        assert!(text.contains("סעיף 12 לחוק החוזים"), "{text}");
+        assert!(text.contains("Contract law and civil rights"), "{text}");
+        let matches = crate::text_search::match_ranges(&text, "בֵּית המשפט");
+        assert_eq!(matches.len(), 2);
+        assert!(glyphs[0].rect.unwrap().left > glyphs[6].rect.unwrap().left);
+        assert_eq!(crate::text_search::match_ranges(&text, "בג\"ץ").len(), 1);
     }
 
     #[test]

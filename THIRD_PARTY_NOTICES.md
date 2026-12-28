@@ -48,6 +48,9 @@ Ruhl Libre Project Authors, licensed under the SIL Open Font License 1.1. LawPDF
 embeds a static Black instance subset to Latin characters
 (`vendor/fonts/FrankRuhlLibre-Black.ttf`), made from the variable font published
 in [google/fonts](https://github.com/google/fonts/tree/main/ofl/frankruhllibre).
+LawPDF also embeds the Regular (weight 400) instance with Hebrew glyphs
+(`vendor/fonts/FrankRuhlLibre-Regular.ttf`) for the interface and searchable
+copies, from [the same family](https://github.com/google/fonts/tree/d02656ab69a1e0e58a41973c6930ec2c306a34c2/ofl/frankruhllibre).
 The family declares no Reserved Font Name, so the instanced subset keeps its
 name. The OFL text is committed under:
 

@@ -35,7 +35,7 @@ pub fn availability() -> Result<String, SystemOcrError> {
 }
 
 /// Recognizes the text in one rendered page image (PNG).
-pub fn recognize_image(image_path: &Path) -> Result<String, SystemOcrError> {
+pub fn recognize_image(image_path: &Path) -> Result<crate::model::OcrPage, SystemOcrError> {
     platform::recognize_image(image_path)
 }
 
@@ -183,7 +183,7 @@ mod platform {
         })
     }
 
-    pub fn recognize_image(image_path: &Path) -> Result<String, SystemOcrError> {
+    pub fn recognize_image(image_path: &Path) -> Result<crate::model::OcrPage, SystemOcrError> {
         let path = std::path::absolute(image_path).unwrap_or_else(|_| image_path.to_path_buf());
         on_multithreaded_thread(move || recognize(&path))
     }
@@ -198,37 +198,62 @@ mod platform {
         // factories can point to freed objects on the next page/request.
         // Retain one process-lifetime MTA reference to match their lifetime;
         // each worker still balances its own CoInitializeEx below.
+        use std::sync::atomic::{AtomicBool, Ordering};
         static MTA_COOKIE: OnceLock<Result<usize, SystemOcrError>> = OnceLock::new();
+        static TIMED_OUT: AtomicBool = AtomicBool::new(false);
+        if TIMED_OUT.load(Ordering::Relaxed) {
+            return Err(SystemOcrError::Unavailable(
+                "Windows OCR stopped responding. Restart LawPDF to retry it.".into(),
+            ));
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("lawpdf-windows-ocr".to_owned())
             .spawn(move || {
-                MTA_COOKIE
-                    .get_or_init(|| {
-                        // SAFETY: Keep COM's MTA alive until process exit, matching
-                        // the cached factories. Initialize on this worker so an
-                        // uninitialized caller/UI thread keeps its apartment choice.
-                        unsafe { CoIncrementMTAUsage() }
-                            .map(|cookie| cookie.0 as usize)
-                            .map_err(|error| {
-                                SystemOcrError::Unavailable(format!(
-                                    "Could not initialize Windows OCR: {error}"
-                                ))
-                            })
-                    })
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let result = work();
-                if initialized {
+                let result = (|| {
+                    MTA_COOKIE
+                        .get_or_init(|| {
+                            // SAFETY: Keep COM's MTA alive until process exit, matching
+                            // the cached factories. Initialize on this worker so an
+                            // uninitialized caller/UI thread keeps its apartment choice.
+                            unsafe { CoIncrementMTAUsage() }
+                                .map(|cookie| cookie.0 as usize)
+                                .map_err(|error| {
+                                    SystemOcrError::Unavailable(format!(
+                                        "Could not initialize Windows OCR: {error}"
+                                    ))
+                                })
+                        })
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                        .ok()
+                        .map_err(|e| {
+                            SystemOcrError::Unavailable(format!(
+                                "Windows OCR initialization failed: {e}"
+                            ))
+                        })?;
+                    let result = work();
                     unsafe { CoUninitialize() };
-                }
-                result
+                    result
+                })();
+                let _ = tx.send(result);
             })
             .map_err(|error| {
                 SystemOcrError::Failed(format!("Could not start Windows OCR: {error}"))
-            })?
-            .join()
-            .map_err(|_| SystemOcrError::Failed("Windows OCR stopped unexpectedly.".to_owned()))?
+            })?;
+        match rx.recv_timeout(std::time::Duration::from_secs(45)) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                TIMED_OUT.store(true, Ordering::Relaxed);
+                Err(SystemOcrError::Failed(
+                    "Windows OCR timed out. Restart LawPDF to retry it.".into(),
+                ))
+            }
+            Err(_) => Err(SystemOcrError::Failed(
+                "Windows OCR stopped unexpectedly.".into(),
+            )),
+        }
     }
 
     fn create_engine() -> Result<OcrEngine, SystemOcrError> {
@@ -261,7 +286,7 @@ mod platform {
         Err(SystemOcrError::Unavailable(NO_LANGUAGE.to_owned()))
     }
 
-    fn recognize(path: &PathBuf) -> Result<String, SystemOcrError> {
+    fn recognize(path: &PathBuf) -> Result<crate::model::OcrPage, SystemOcrError> {
         let failed = |stage: &str, error: windows::core::Error| {
             SystemOcrError::Failed(format!("Windows OCR could not {stage}: {error}"))
         };
@@ -283,7 +308,7 @@ mod platform {
         } else {
             image
         };
-        let rgba = image.to_rgba8();
+        let rgba = image.into_rgba8();
         let (width, height) = rgba.dimensions();
         let mut bgra = rgba.into_raw();
         for pixel in bgra.chunks_exact_mut(4) {
@@ -314,21 +339,31 @@ mod platform {
             .map_err(|error| failed("read the recognized lines", error))?;
 
         let mut lines = Vec::new();
-        for index in 0..ocr_lines.Size().unwrap_or(0) {
-            let Ok(line) = ocr_lines.GetAt(index) else {
-                continue;
-            };
-            let text = line.Text().map(|text| text.to_string()).unwrap_or_default();
+        let mut locations = Vec::new();
+        for index in 0..ocr_lines
+            .Size()
+            .map_err(|e| failed("count text lines", e))?
+        {
+            let line = ocr_lines
+                .GetAt(index)
+                .map_err(|e| failed("get a text line", e))?;
+            let text = line.Text().map_err(|e| failed("read text", e))?.to_string();
             if text.trim().is_empty() {
                 continue;
             }
             let mut bounds: Option<(f64, f64, f64, f64)> = None;
             if let Ok(words) = line.Words() {
                 for word_index in 0..words.Size().unwrap_or(0) {
-                    let Ok(rect) = words.GetAt(word_index).and_then(|word| word.BoundingRect())
-                    else {
+                    let Ok(word) = words.GetAt(word_index) else {
                         continue;
                     };
+                    let Ok(rect) = word.BoundingRect() else {
+                        continue;
+                    };
+                    if let Ok(value) = word.Text() {
+                        locations
+                            .push((value.to_string(), [rect.X, rect.Y, rect.Width, rect.Height]));
+                    }
                     let (left, top) = (f64::from(rect.X), f64::from(rect.Y));
                     let (right, bottom) =
                         (left + f64::from(rect.Width), top + f64::from(rect.Height));
@@ -353,7 +388,32 @@ mod platform {
                 bottom,
             });
         }
-        Ok(assemble_page_text(&lines))
+        let text = assemble_page_text(&lines);
+        let mut offset = 0;
+        let mut words = Vec::new();
+        for (value, rect) in locations {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let Some(delta) = text[offset..].find(value) else {
+                continue;
+            };
+            let start = offset + delta;
+            offset = start + value.len();
+            if let Some(word) = crate::model::OcrWord::from_pixels(
+                start..offset,
+                rect,
+                (width as f32, height as f32),
+            ) {
+                words.push(word);
+            }
+        }
+        Ok(crate::model::OcrPage {
+            text: text.into(),
+            words: words.into(),
+            bilingual: false,
+        })
     }
 }
 
@@ -379,7 +439,7 @@ mod platform {
         Ok("en-US".to_owned())
     }
 
-    pub fn recognize_image(image_path: &Path) -> Result<String, SystemOcrError> {
+    pub fn recognize_image(image_path: &Path) -> Result<crate::model::OcrPage, SystemOcrError> {
         let bytes = std::fs::read(image_path).map_err(|error| {
             SystemOcrError::Failed(format!("Could not read the OCR page image: {error}"))
         })?;
@@ -409,7 +469,7 @@ mod platform {
             })?;
 
             let Some(results) = request.results() else {
-                return Ok(String::new());
+                return Ok(Default::default());
             };
             let mut lines = Vec::new();
             for index in 0..results.count() {
@@ -436,7 +496,7 @@ mod platform {
                     bottom,
                 });
             }
-            Ok(assemble_page_text(&lines))
+            Ok(assemble_page_text(&lines).into())
         })
     }
 }
@@ -455,7 +515,7 @@ mod platform {
         ))
     }
 
-    pub fn recognize_image(_image_path: &Path) -> Result<String, SystemOcrError> {
+    pub fn recognize_image(_image_path: &Path) -> Result<crate::model::OcrPage, SystemOcrError> {
         Err(SystemOcrError::Unavailable(
             "This platform has no built-in OCR engine.".to_owned(),
         ))

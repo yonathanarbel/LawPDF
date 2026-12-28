@@ -34,11 +34,11 @@ pub(super) enum FindScope {
 }
 
 enum FindWork {
-    Page(usize, String, Option<String>),
+    Page(usize, String, Option<Arc<str>>),
     Review(Arc<LiquidDocument>),
 }
 enum FindResult {
-    Page(usize, Vec<SearchHit>),
+    Page(usize, Vec<SearchHit>, bool),
     Review(Vec<SearchHit>),
 }
 
@@ -52,6 +52,7 @@ pub(super) struct FindSession {
     queued: HashSet<usize>,
     waiting: HashSet<usize>,
     pub(super) scanned: HashSet<usize>,
+    pub(super) missing_text: HashSet<usize>,
     inflight: usize,
     review: Option<Arc<LiquidDocument>>,
     review_complete: bool,
@@ -76,13 +77,14 @@ impl FindSession {
             for job in input {
                 let result = match job {
                     FindWork::Page(page, text, ocr) => {
+                        let missing = text.trim().is_empty() && ocr.is_none();
                         let mut hits = find_hits(&text, &needle, page, SearchSource::NativeText);
                         if let Some(ocr) =
                             ocr.filter(|ocr| !ocr.trim().is_empty() && ocr.trim() != text.trim())
                         {
                             hits.extend(find_hits(&ocr, &needle, page, SearchSource::OcrText));
                         }
-                        FindResult::Page(page, hits)
+                        FindResult::Page(page, hits, missing)
                     }
                     FindWork::Review(review) => {
                         FindResult::Review(review_search_hits(&review, &needle))
@@ -108,6 +110,7 @@ impl FindSession {
             pages: pages.into(),
             waiting: HashSet::new(),
             scanned: HashSet::new(),
+            missing_text: HashSet::new(),
             inflight: 0,
             review: None,
             review_complete: false,
@@ -279,7 +282,12 @@ impl PdfEditorApp {
         while let Ok(result) = s.rx.try_recv() {
             s.inflight = s.inflight.saturating_sub(1);
             match result {
-                FindResult::Page(page, hits) => {
+                FindResult::Page(page, hits, missing) => {
+                    if missing {
+                        s.missing_text.insert(page);
+                    } else {
+                        s.missing_text.remove(&page);
+                    }
                     s.scanned.insert(page);
                     self.search_state.replace_page_hits(page, hits);
                 }
@@ -336,8 +344,8 @@ impl PdfEditorApp {
             let ocr = self
                 .ocr_states
                 .get(page)
-                .and_then(OcrPageState::text)
-                .map(String::from);
+                .and_then(OcrPageState::page)
+                .map(|page| page.text.clone());
             if s.tx.try_send(FindWork::Page(page, text, ocr)).is_ok() {
                 s.inflight += 1;
             }

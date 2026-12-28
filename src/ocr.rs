@@ -8,7 +8,7 @@ use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::model::OcrPageState;
+use crate::model::{OcrPage, OcrPageState, OcrWord};
 use crate::pdf_backend::{PdfEngine, save_with_ocr_text};
 use crate::render_worker::RenderRequest;
 use crate::settings::app_data_dir;
@@ -33,6 +33,7 @@ pub struct OcrEvent {
     pub page_index: usize,
     pub state: OcrPageState,
     pub status: Option<String>,
+    pub finished: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +50,7 @@ struct OcrCache {
 pub enum LocalOcrEngine {
     System,
     Tesseract,
+    Hebrew,
 }
 
 impl LocalOcrEngine {
@@ -56,6 +58,7 @@ impl LocalOcrEngine {
         match self {
             LocalOcrEngine::System => system_ocr::engine_name(),
             LocalOcrEngine::Tesseract => "Tesseract",
+            LocalOcrEngine::Hebrew => "Hebrew + English OCR",
         }
     }
 }
@@ -81,258 +84,79 @@ fn engine_preference() -> EnginePreference {
     }
 }
 
-/// Chooses the local engine for a job, or explains why none can run.
+/// Choose native OCR for ordinary pages. An explicit Hebrew request must
+/// never silently use a machine's English-only recognizer.
 pub fn local_ocr_engine() -> Result<LocalOcrEngine, String> {
-    let preference = engine_preference();
-    let system_error = if preference == EnginePreference::Tesseract {
-        None
-    } else {
-        match system_ocr::availability() {
-            Ok(_) => return Ok(LocalOcrEngine::System),
-            Err(error) => Some(error),
-        }
-    };
-    if preference == EnginePreference::System {
-        return Err(system_error
-            .map(|error| error.message().to_owned())
-            .unwrap_or_default());
-    }
-    match tesseract_version() {
-        Ok(_) => Ok(LocalOcrEngine::Tesseract),
-        Err(tesseract_error) => Err(no_local_engine_message(
-            system_error.as_ref(),
-            &tesseract_error,
-        )),
-    }
+    choose_engine(false)
 }
 
-fn no_local_engine_message(system_error: Option<&SystemOcrError>, tesseract_error: &str) -> String {
-    match system_error {
-        Some(error) if cfg!(any(target_os = "windows", target_os = "macos")) => {
-            error.message().to_owned()
-        }
-        _ => format!(
-            "No OCR engine is available on this computer. Install Tesseract OCR and make sure \
-             it is on PATH, or use Cloud OCR with an OpenRouter key. ({tesseract_error})"
-        ),
+fn choose_engine(bilingual: bool) -> Result<LocalOcrEngine, String> {
+    if bilingual {
+        return tesseract::available(true);
     }
-}
-
-/// Recognizes one rendered page image with the given local engine. If the
-/// built-in recognizer fails on a particular image, Tesseract is tried when it
-/// is installed.
-pub fn recognize_page_image(engine: LocalOcrEngine, image_path: &Path) -> Result<String, String> {
-    match engine {
-        LocalOcrEngine::Tesseract => run_tesseract_image(image_path),
-        LocalOcrEngine::System => match system_ocr::recognize_image(image_path) {
-            Ok(text) => Ok(text),
-            Err(error) if engine_preference() != EnginePreference::System => {
-                run_tesseract_image(image_path).map_err(|_| error.message().to_owned())
-            }
-            Err(error) => Err(error.message().to_owned()),
+    match engine_preference() {
+        EnginePreference::Tesseract => tesseract::available(false),
+        preference => match system_ocr::availability() {
+            Ok(_) => Ok(LocalOcrEngine::System),
+            Err(e) if preference == EnginePreference::System => Err(e.message().into()),
+            Err(e) => tesseract::available(false).map_err(|detail| {
+                let action = if cfg!(windows) {
+                    "Repair LawPDF or add a Windows OCR language in Settings."
+                } else {
+                    "Install Tesseract OCR with English language data."
+                };
+                format!("{} {action} {detail}", e.message())
+            }),
         },
     }
 }
 
-pub fn spawn_ocr_job(
-    document_epoch: u64,
-    pdf_path: PathBuf,
-    page_count: usize,
-    tx: Sender<OcrEvent>,
-    render_tx: crate::render_worker::RenderSender,
-) {
-    thread::spawn(move || {
-        let engine = match local_ocr_engine() {
-            Ok(engine) => engine,
-            Err(error) => {
-                fail_ocr_job(&tx, document_epoch, &pdf_path, page_count, error);
-                return;
-            }
-        };
-
-        for page_index in 0..page_count {
-            let _ = tx.send(OcrEvent {
-                document_epoch,
-                path: pdf_path.clone(),
-                page_index,
-                state: OcrPageState::Running,
-                status: Some(format!(
-                    "{}: reading page {} of {page_count}...",
-                    engine.label(),
-                    page_index + 1
-                )),
-            });
-
-            let state = match ocr_page(engine, &render_tx, &pdf_path, page_index) {
-                Ok(text) => OcrPageState::Done(text),
-                Err(error) => OcrPageState::Failed(error),
-            };
-
-            let _ = tx.send(OcrEvent {
-                document_epoch,
-                path: pdf_path.clone(),
-                page_index,
-                state,
-                status: (page_index + 1 == page_count)
-                    .then(|| format!("{}: OCR finished for {page_count} page(s).", engine.label())),
-            });
-        }
-    });
-}
-
-/// Reports a job that cannot start once, rather than once per page, and
-/// returns every page to idle so the buttons become available again.
-fn fail_ocr_job(
-    tx: &Sender<OcrEvent>,
-    document_epoch: u64,
-    pdf_path: &PathBuf,
-    page_count: usize,
-    error: String,
-) {
-    for page_index in 0..page_count {
-        let state = if page_index == 0 {
-            OcrPageState::Failed(error.clone())
-        } else {
-            OcrPageState::Idle
-        };
-        let _ = tx.send(OcrEvent {
-            document_epoch,
-            path: pdf_path.clone(),
-            page_index,
-            state,
-            status: None,
-        });
+fn recognize(engine: LocalOcrEngine, image: &Path) -> Result<(OcrPage, bool), String> {
+    if engine != LocalOcrEngine::System {
+        return tesseract::recognize(image, engine == LocalOcrEngine::Hebrew)
+            .map(|page| (page, false));
     }
-    send_ocr_status(
-        tx,
-        document_epoch,
-        pdf_path,
-        format!("OCR could not start: {error}"),
-    );
+    let result = system_ocr::recognize_image(image);
+    fallback_on_empty(result, engine_preference(), || {
+        tesseract::recognize(image, false)
+    })
 }
 
-/// Recognizes the pages that have no OCR text yet on this computer and saves
-/// a copy of the PDF with an invisible, searchable text layer. Nothing leaves
-/// the device.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_local_ocr_save_job(
-    document_epoch: u64,
-    pdf_path: PathBuf,
-    page_count: usize,
-    page_sizes: Vec<(f32, f32)>,
-    destination: PathBuf,
-    initial_ocr_text: Vec<Option<String>>,
-    tx: Sender<OcrEvent>,
-    render_tx: crate::render_worker::RenderSender,
-) {
-    thread::spawn(move || {
-        let mut ocr_text = initial_ocr_text
-            .into_iter()
-            .take(page_count)
-            .map(|text| text.unwrap_or_default())
-            .collect::<Vec<_>>();
-        ocr_text.resize(page_count, String::new());
-        let pages_to_ocr = ocr_text
-            .iter()
-            .enumerate()
-            .filter(|(_, text)| text.trim().is_empty())
-            .map(|(page_index, _)| page_index)
-            .collect::<Vec<_>>();
-
-        if !pages_to_ocr.is_empty() {
-            let engine = match local_ocr_engine() {
-                Ok(engine) => engine,
-                Err(error) => {
-                    for page_index in &pages_to_ocr {
-                        let state = if Some(page_index) == pages_to_ocr.first() {
-                            OcrPageState::Failed(error.clone())
-                        } else {
-                            OcrPageState::Idle
-                        };
-                        let _ = tx.send(OcrEvent {
-                            document_epoch,
-                            path: pdf_path.clone(),
-                            page_index: *page_index,
-                            state,
-                            status: None,
-                        });
-                    }
-                    send_ocr_status(
-                        &tx,
-                        document_epoch,
-                        &pdf_path,
-                        format!("OCR could not start: {error}"),
-                    );
-                    return;
-                }
-            };
-
-            let mut failed = 0usize;
-            for (done, page_index) in pages_to_ocr.iter().copied().enumerate() {
-                let _ = tx.send(OcrEvent {
-                    document_epoch,
-                    path: pdf_path.clone(),
-                    page_index,
-                    state: OcrPageState::Running,
-                    status: Some(format!(
-                        "{}: reading page {} of {page_count} ({}/{} left to read)...",
-                        engine.label(),
-                        page_index + 1,
-                        done + 1,
-                        pages_to_ocr.len()
-                    )),
-                });
-                let state = match ocr_page(engine, &render_tx, &pdf_path, page_index) {
-                    Ok(text) => {
-                        ocr_text[page_index] = text.clone();
-                        OcrPageState::Done(text)
-                    }
-                    Err(error) => {
-                        failed += 1;
-                        OcrPageState::Failed(error)
-                    }
-                };
-                let _ = tx.send(OcrEvent {
-                    document_epoch,
-                    path: pdf_path.clone(),
-                    page_index,
-                    state,
-                    status: None,
-                });
-            }
-            if failed > 0 {
-                send_ocr_status(
-                    &tx,
-                    document_epoch,
-                    &pdf_path,
-                    format!("OCR stopped; {failed} page(s) failed. No copy was saved."),
-                );
-                return;
-            }
+fn fallback_on_empty(
+    result: Result<OcrPage, SystemOcrError>,
+    preference: EnginePreference,
+    fallback: impl FnOnce() -> Result<OcrPage, String>,
+) -> Result<(OcrPage, bool), String> {
+    match result {
+        Ok(page) if !page.trim().is_empty() || preference == EnginePreference::System => {
+            Ok((page, false))
         }
-
-        send_ocr_status(
-            &tx,
-            document_epoch,
-            &pdf_path,
-            format!("Embedding OCR text in {}", destination.display()),
-        );
-        match save_with_ocr_text(&pdf_path, &destination, &page_sizes, &ocr_text) {
-            Ok(_report) => send_ocr_status(
-                &tx,
-                document_epoch,
-                &pdf_path,
-                format!("Saved searchable PDF {}", destination.display()),
-            ),
-            Err(error) => send_ocr_status(
-                &tx,
-                document_epoch,
-                &pdf_path,
-                format!("Could not save OCR PDF: {error}"),
-            ),
-        }
-    });
+        Err(e) if preference == EnginePreference::System => Err(e.message().to_owned()),
+        other => match fallback() {
+            Ok(page) => Ok((page, true)),
+            Err(detail) => match other {
+                Ok(page) if !cfg!(windows) => Ok((page, false)),
+                Ok(_) => Err(format!(
+                    "No text from Windows OCR. Offline fallback failed: {detail}"
+                )),
+                Err(e) => Err(format!("{} Offline fallback failed: {detail}", e.message())),
+            },
+        },
+    }
 }
+
+pub fn recognize_page_image(engine: LocalOcrEngine, path: &Path) -> Result<String, String> {
+    let (page, _) = recognize(engine, path)?;
+    if page.trim().is_empty() {
+        Err("OCR found no recognizable text. Check the scan or try Hebrew + English.".into())
+    } else {
+        Ok(page.text.to_string())
+    }
+}
+
+mod local;
+mod tesseract;
+pub use local::LocalJob;
 
 fn load_legacy_cache(path: &Path, page_count: usize) -> Option<Vec<OcrPageState>> {
     let cache_path = ocr_cache_path(path)?;
@@ -350,7 +174,7 @@ fn load_legacy_cache(path: &Path, page_count: usize) -> Option<Vec<OcrPageState>
             .pages
             .into_iter()
             .map(|page| match page {
-                Some(text) if !text.trim().is_empty() => OcrPageState::Done(text),
+                Some(text) if !text.trim().is_empty() => OcrPageState::Done(text.into()),
                 _ => OcrPageState::Idle,
             })
             .collect(),
@@ -407,7 +231,8 @@ pub fn spawn_openrouter_ocr_save_job(
         {
             Ok(client) => client,
             Err(error) => {
-                send_ocr_status(
+                end_cloud_job(
+                    true,
                     &tx,
                     document_epoch,
                     &pdf_path,
@@ -459,6 +284,7 @@ pub fn spawn_openrouter_ocr_save_job(
         for batch in pages_to_ocr.chunks(OPENROUTER_OCR_BATCH_PAGES) {
             for page_index in batch {
                 let _ = tx.send(OcrEvent {
+                    finished: false,
                     document_epoch,
                     path: pdf_path.clone(),
                     page_index: *page_index,
@@ -485,10 +311,11 @@ pub fn spawn_openrouter_ocr_save_job(
                         completed_requested += 1;
                         ocr_text[page_index] = text.clone();
                         let _ = tx.send(OcrEvent {
+                            finished: false,
                             document_epoch,
                             path: pdf_path.clone(),
                             page_index,
-                            state: OcrPageState::Done(text),
+                            state: OcrPageState::Done(text.into()),
                             status: Some(format!(
                                 "OCR page {} ready ({}/{})",
                                 page_index + 1,
@@ -502,6 +329,7 @@ pub fn spawn_openrouter_ocr_save_job(
                     for page_index in batch {
                         failed += 1;
                         let _ = tx.send(OcrEvent {
+                            finished: false,
                             document_epoch,
                             path: pdf_path.clone(),
                             page_index: *page_index,
@@ -514,7 +342,8 @@ pub fn spawn_openrouter_ocr_save_job(
         }
 
         if failed > 0 {
-            send_ocr_status(
+            end_cloud_job(
+                true,
                 &tx,
                 document_epoch,
                 &pdf_path,
@@ -530,13 +359,15 @@ pub fn spawn_openrouter_ocr_save_job(
             format!("Embedding OCR text in {}", destination.display()),
         );
         match save_with_ocr_text(&pdf_path, &destination, &page_sizes, &ocr_text) {
-            Ok(_report) => send_ocr_status(
+            Ok(_report) => end_cloud_job(
+                false,
                 &tx,
                 document_epoch,
                 &pdf_path,
                 format!("Saved OCR PDF {}", destination.display()),
             ),
-            Err(error) => send_ocr_status(
+            Err(error) => end_cloud_job(
+                true,
                 &tx,
                 document_epoch,
                 &pdf_path,
@@ -544,120 +375,6 @@ pub fn spawn_openrouter_ocr_save_job(
             ),
         }
     });
-}
-
-fn ocr_page(
-    engine: LocalOcrEngine,
-    render_tx: &crate::render_worker::RenderSender,
-    pdf_path: &PathBuf,
-    page_index: usize,
-) -> Result<String, String> {
-    let image_path = temp_image_path(page_index);
-    if let Err(error) =
-        export_ocr_image(render_tx, pdf_path.clone(), page_index, image_path.clone())
-    {
-        let _ = std::fs::remove_file(&image_path);
-        return Err(error);
-    }
-
-    let result = recognize_page_image(engine, &image_path);
-    let _ = std::fs::remove_file(&image_path);
-    result
-}
-
-/// Confirms that Tesseract can be launched, returning its version line.
-fn tesseract_version() -> Result<String, String> {
-    let mut command = Command::new("tesseract");
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = command
-        .output()
-        .map_err(|error| format!("tesseract was not found: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("tesseract --version exited with {}", output.status));
-    }
-    let text = if output.stdout.is_empty() {
-        output.stderr
-    } else {
-        output.stdout
-    };
-    Ok(String::from_utf8_lossy(&text)
-        .lines()
-        .next()
-        .unwrap_or("tesseract")
-        .trim()
-        .to_owned())
-}
-
-fn run_tesseract_image(image_path: &Path) -> Result<String, String> {
-    let mut command = Command::new("tesseract");
-    command
-        .arg(image_path)
-        .arg("stdout")
-        .arg("-l")
-        .arg("eng")
-        .arg("--psm")
-        .arg(LOCAL_TESSERACT_PSM)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "failed to run tesseract; install Tesseract OCR and make sure it is on PATH: {error}"
-        )
-    })?;
-
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => break,
-            Ok(None) => {
-                if started.elapsed() >= LOCAL_TESSERACT_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "tesseract timed out after {} seconds",
-                        LOCAL_TESSERACT_TIMEOUT.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("failed while waiting for tesseract: {error}"));
-            }
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("failed to read tesseract output: {error}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("tesseract exited with {}", output.status)
-        } else {
-            stderr
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn export_ocr_image(
@@ -981,8 +698,30 @@ fn parse_ocr_batch_response(
     Ok(texts)
 }
 
+fn end_cloud_job(
+    failed: bool,
+    tx: &Sender<OcrEvent>,
+    document_epoch: u64,
+    path: &Path,
+    status: String,
+) {
+    let _ = tx.send(OcrEvent {
+        document_epoch,
+        path: path.to_path_buf(),
+        page_index: usize::MAX,
+        finished: true,
+        state: if failed {
+            OcrPageState::Failed(status.clone())
+        } else {
+            OcrPageState::Idle
+        },
+        status: Some(status),
+    });
+}
+
 fn send_ocr_status(tx: &Sender<OcrEvent>, document_epoch: u64, pdf_path: &PathBuf, status: String) {
     let _ = tx.send(OcrEvent {
+        finished: false,
         document_epoch,
         path: pdf_path.clone(),
         page_index: usize::MAX,
@@ -1087,13 +826,14 @@ fn stable_hash(value: &str) -> String {
 const SELF_TEST_IMAGE: &[u8] = include_bytes!("../assets/ocr-self-test.png");
 const SELF_TEST_WORDS: [&str; 4] = ["consideration", "bargained", "promise", "enforceable"];
 
-/// `--ocr-self-test [--pdf <file> [--page <n>]] [--output <file>]`
+/// `--ocr-self-test [--hebrew] [--pdf <file> [--page <n>]] [--output <file>]`
 ///
 /// Reports which local engine is available, recognizes the built-in sample,
 /// and optionally one page of a PDF. Returns whether every check passed.
 pub fn run_ocr_self_test(args: impl IntoIterator<Item = OsString>) -> Result<bool, String> {
     let mut pdf_path: Option<PathBuf> = None;
     let mut page_number = 1usize;
+    let mut bilingual = false;
     let mut output_path: Option<PathBuf> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -1101,7 +841,9 @@ pub fn run_ocr_self_test(args: impl IntoIterator<Item = OsString>) -> Result<boo
             continue;
         }
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
-        if arg == OsStr::new("--pdf") {
+        if arg == OsStr::new("--hebrew") {
+            bilingual = true;
+        } else if arg == OsStr::new("--pdf") {
             pdf_path = Some(PathBuf::from(value("--pdf")?));
         } else if arg == OsStr::new("--page") {
             page_number = value("--page")?
@@ -1124,11 +866,11 @@ pub fn run_ocr_self_test(args: impl IntoIterator<Item = OsString>) -> Result<boo
         Ok(language) => json!({ "available": true, "language": language }),
         Err(error) => json!({ "available": false, "detail": error.message() }),
     };
-    let tesseract = match tesseract_version() {
+    let tesseract = match tesseract::version() {
         Ok(version) => json!({ "available": true, "version": version }),
         Err(error) => json!({ "available": false, "detail": error }),
     };
-    let engine = local_ocr_engine();
+    let engine = choose_engine(bilingual);
 
     let sample = match &engine {
         Ok(engine) => {
@@ -1175,13 +917,16 @@ pub fn run_ocr_self_test(args: impl IntoIterator<Item = OsString>) -> Result<boo
                         .export_page_png(path, page_index, &image_path, OCR_RENDER_SCALE)
                         .map_err(|error| format!("Could not render page {page_number}: {error:#}"))
                 })
-                .and_then(|_| recognize_page_image(*engine, &image_path));
+                .and_then(|_| recognize(*engine, &image_path));
             let _ = std::fs::remove_file(&image_path);
             match result {
-                Ok(text) => json!({
+                Ok((text, fallback)) => json!({
                     "path": path.display().to_string(),
                     "page": page_number,
-                    "passed": !text.trim().is_empty(),
+                    "passed": !text.trim().is_empty() && text.valid_words() && (!bilingual
+                        || (crate::hebrew::contains(&text) && !text.words.is_empty())),
+                    "fallback_used": fallback,
+                    "word_boxes": text.words.len(),
                     "characters": text.chars().filter(|ch| !ch.is_whitespace()).count(),
                     "words": text.split_whitespace().count(),
                     "preview": preview(&text, 600),
@@ -1222,6 +967,125 @@ pub fn run_ocr_self_test(args: impl IntoIterator<Item = OsString>) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_or_unavailable_native_ocr_retries_offline_and_preserves_errors() {
+        for result in [
+            Ok(OcrPage::from("  ")),
+            Err(SystemOcrError::Failed("Windows timeout".into())),
+            Err(SystemOcrError::Unavailable("No language".into())),
+        ] {
+            let (text, used) = fallback_on_empty(result, EnginePreference::Auto, || {
+                Ok(OcrPage::from("Recovered"))
+            })
+            .unwrap();
+            assert_eq!(&*text, "Recovered");
+            assert!(used);
+        }
+        let (_, used) = fallback_on_empty(
+            Ok(OcrPage::from("Read locally")),
+            EnginePreference::Auto,
+            || panic!("unnecessary second pass"),
+        )
+        .unwrap();
+        assert!(!used);
+        let error = fallback_on_empty(
+            Err(SystemOcrError::Failed("Windows timeout".into())),
+            EnginePreference::Auto,
+            || Err("missing models".into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("timeout") && error.contains("missing models"));
+        assert!(
+            fallback_on_empty(
+                Err(SystemOcrError::Failed("failure".into())),
+                EnginePreference::System,
+                || panic!("pinned engine must stay pinned")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bilingual_scan_job_saves_a_located_searchable_copy() {
+        if let Err(message) = choose_engine(true) {
+            eprintln!("Skipping optional Tesseract Hebrew integration check: {message}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("פסק דין.pdf");
+        let target = dir.path().join("חיפוש.pdf");
+        let original = include_bytes!("../tests/fixtures/ocr/hebrew-scan.pdf");
+        std::fs::write(&source, original).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        LocalJob {
+            epoch: 5,
+            path: source.clone(),
+            start_page: 0,
+            bilingual: true,
+            cached: vec![None],
+            save: Some((target.clone(), vec![(612., 792.)])),
+            cancel: Default::default(),
+        }
+        .spawn(tx)
+        .unwrap();
+        let events: Vec<_> = rx.iter().collect();
+        assert!(events.last().unwrap().finished, "{events:?}");
+        assert!(
+            matches!(events.last().unwrap().state, OcrPageState::Idle),
+            "{events:?}"
+        );
+        let page = events.iter().find_map(|e| e.state.page()).unwrap();
+        assert!(page.valid_words() && page.bilingual && page.words.len() > 10);
+        let found =
+            |text: &str, needle: &str| !crate::text_search::match_ranges(text, needle).is_empty();
+        let pdf = PdfEngine::new().unwrap();
+        let restored = pdf.load_page_text(&target, 0).unwrap();
+        for needle in ["בית המשפט", "סעיף", "חוזה", "Contract law"] {
+            assert!(
+                found(page, needle),
+                "Missing {needle} in OCR text: {:?}",
+                page.text
+            );
+            assert!(
+                found(&restored, needle),
+                "Missing {needle} after saving: {restored:?}"
+            );
+        }
+        let top = &page.words[0];
+        assert!(
+            top.bounds.right > 0.85 && top.bounds.bottom > 0.8,
+            "{top:?}"
+        );
+        assert_eq!(
+            pdf.render_page(&source, 0, 0.7).unwrap().rgba,
+            pdf.render_page(&target, 0, 0.7).unwrap().rgba
+        );
+        assert_eq!(&std::fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn cancelled_job_keeps_its_cache_and_never_writes_an_unfinished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pdf");
+        std::fs::write(&target, b"untouched").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        LocalJob {
+            epoch: 10,
+            path: dir.path().join("input.pdf"),
+            start_page: 0,
+            bilingual: false,
+            cached: vec![Some("recognized text".into())],
+            save: Some((target.clone(), vec![(612., 792.)])),
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }
+        .spawn(tx)
+        .unwrap();
+        let events: Vec<_> = rx.iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].finished && events[0].status.as_deref().unwrap().contains("stopped"));
+        assert_eq!(std::fs::read(target).unwrap(), b"untouched");
+    }
 
     #[test]
     fn local_engine_reads_the_built_in_sample() {

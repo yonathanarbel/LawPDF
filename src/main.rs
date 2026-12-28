@@ -13,6 +13,7 @@ mod diagnostics;
 mod document_store;
 mod footnote_sources;
 mod hashing;
+mod hebrew;
 mod layout_roles;
 #[cfg(target_os = "linux")]
 mod linux_desktop;

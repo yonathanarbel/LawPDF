@@ -100,7 +100,7 @@ impl ParagraphCache {
             ui.style(),
             width,
         );
-        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let galley = bidi::layout(ui, job);
         let estimated = galley
             .num_vertices
             .saturating_mul(std::mem::size_of::<egui::epaint::Vertex>())

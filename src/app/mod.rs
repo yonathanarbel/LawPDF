@@ -3,6 +3,7 @@ mod annotation_digest;
 mod annotation_list;
 mod annotation_saving;
 mod annotation_session;
+mod bidi;
 mod chat_ui;
 mod chrome;
 mod citation_copy;
@@ -19,6 +20,7 @@ mod frame_bench;
 mod journal;
 mod jump_history;
 mod motion;
+mod ocr_ui;
 #[cfg(target_os = "linux")]
 mod platform_ui;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -94,9 +96,7 @@ use crate::model::{
     MarkerStyle, OcrPageState, PageLink, PageTextChar, PdfNavigation, PdfOutlineItem, PdfRect,
     SearchHit, SearchSource, Tool,
 };
-use crate::ocr::{
-    OcrEvent, spawn_local_ocr_save_job, spawn_ocr_job, spawn_openrouter_ocr_save_job,
-};
+use crate::ocr::{OcrEvent, spawn_openrouter_ocr_save_job};
 use crate::pdf_backend::{
     LAWPDF_COMMENT_ID_PREFIX, PdfEngine, export_text, sidecar_path_for_export,
 };
@@ -347,6 +347,17 @@ fn install_eb_garamond(ctx: &Context) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, "EB Garamond".to_owned());
+    }
+    fonts.font_data.insert(
+        "Frank Hebrew".into(),
+        Arc::new(FontData::from_static(crate::hebrew::FONT)),
+    );
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push("Frank Hebrew".into());
     }
     ctx.set_fonts(fonts);
 }
@@ -609,6 +620,8 @@ pub struct PdfEditorApp {
     search_state: SearchState,
     ocr_states: Vec<OcrPageState>,
     ocr_progress: Option<OcrProgress>,
+    ocr_bilingual: bool,
+    local_ocr_jobs: HashMap<u64, ocr_ui::LocalRun>,
     ocr_tx: Sender<OcrEvent>,
     ocr_rx: Receiver<OcrEvent>,
     scroll_target_page: Option<usize>,
@@ -1573,6 +1586,8 @@ impl PdfEditorApp {
             search_state: SearchState::default(),
             ocr_states: Vec::new(),
             ocr_progress: None,
+            ocr_bilingual: false,
+            local_ocr_jobs: HashMap::new(),
             ocr_tx,
             ocr_rx,
             scroll_target_page: Some(0),
@@ -2053,6 +2068,7 @@ impl PdfEditorApp {
             .retain(|(epoch, _, _)| *epoch != closing_epoch);
         self.annotation_sessions.remove(&closing_epoch);
         self.review_jobs.remove(&closing_epoch);
+        self.local_ocr_jobs.remove(&closing_epoch);
         let closing_pending_markdown = self
             .pending_markdown_request
             .as_ref()
@@ -3000,41 +3016,6 @@ impl PdfEditorApp {
         }
     }
 
-    fn ocr_result_sender(&self, page_count: usize) -> Sender<OcrEvent> {
-        if let Some(session) = self.annotation_sessions.get(&self.document_epoch) {
-            crate::ocr::cached_events(
-                session.revision.clone(),
-                page_count,
-                self.ocr_tx.clone(),
-                self.repaint_context.clone(),
-            )
-        } else {
-            worker_waking_sender(self.ocr_tx.clone(), self.repaint_context.clone())
-        }
-    }
-
-    fn start_ocr(&mut self) {
-        let Some(document) = self.document.as_ref() else {
-            return;
-        };
-
-        let page_count = document.page_count;
-        let pdf_path = document.path.clone();
-        self.ocr_states = vec![OcrPageState::Pending; page_count];
-        self.ocr_progress = Some(OcrProgress {
-            started_at: Instant::now(),
-            initial_completed: 0,
-        });
-        spawn_ocr_job(
-            self.document_epoch,
-            pdf_path,
-            page_count,
-            self.ocr_result_sender(page_count),
-            self.render_tx.clone(),
-        );
-        self.status = "OCR started in the background.".to_owned();
-    }
-
     fn start_openrouter_ocr_save(&mut self) {
         self.start_ocr_save(OcrSaveBackend::OpenRouter);
     }
@@ -3044,6 +3025,9 @@ impl PdfEditorApp {
     }
 
     fn start_ocr_save(&mut self, backend: OcrSaveBackend) {
+        if self.ocr_is_active() {
+            return;
+        }
         let Some(document) = self.document.as_ref() else {
             return;
         };
@@ -3082,9 +3066,15 @@ impl PdfEditorApp {
             return;
         };
 
-        if self.ocr_states.len() != page_count {
-            self.ocr_states = vec![OcrPageState::Idle; page_count];
-        }
+        let Some(api_key) = api_key else {
+            self.start_local_for(
+                self.document_epoch,
+                self.local_bilingual(),
+                Some((destination, page_sizes)),
+            );
+            return;
+        };
+        self.ocr_states.resize(page_count, OcrPageState::Idle);
         let initial_ocr_text = self
             .ocr_states
             .iter()
@@ -3103,35 +3093,18 @@ impl PdfEditorApp {
             started_at: Instant::now(),
             initial_completed: cached_pages,
         });
-        let engine_label = match api_key {
-            Some(api_key) => {
-                spawn_openrouter_ocr_save_job(
-                    self.document_epoch,
-                    pdf_path,
-                    page_count,
-                    page_sizes,
-                    destination.clone(),
-                    initial_ocr_text,
-                    api_key,
-                    self.ocr_result_sender(page_count),
-                    self.render_tx.clone(),
-                );
-                "Cloud OCR (OpenRouter)"
-            }
-            None => {
-                spawn_local_ocr_save_job(
-                    self.document_epoch,
-                    pdf_path,
-                    page_count,
-                    page_sizes,
-                    destination.clone(),
-                    initial_ocr_text,
-                    self.ocr_result_sender(page_count),
-                    self.render_tx.clone(),
-                );
-                "OCR"
-            }
-        };
+        spawn_openrouter_ocr_save_job(
+            self.document_epoch,
+            pdf_path,
+            page_count,
+            page_sizes,
+            destination.clone(),
+            initial_ocr_text,
+            api_key,
+            self.ocr_result_sender(self.document_epoch, page_count),
+            self.render_tx.clone(),
+        );
+        let engine_label = "Cloud OCR (OpenRouter)";
         self.status = if cached_pages > 0 {
             format!(
                 "{engine_label} started with {cached_pages} cached page(s); saving {}",
@@ -3146,74 +3119,25 @@ impl PdfEditorApp {
         let mut current_ocr_text_changed = false;
 
         while let Ok(event) = self.ocr_rx.try_recv() {
-            let error_notice = match &event.state {
-                OcrPageState::Failed(error) if event.page_index == usize::MAX => {
-                    Some(error.clone())
-                }
-                OcrPageState::Failed(error) => Some(format!(
-                    "OCR failed on page {}: {error}",
-                    event.page_index + 1
-                )),
-                _ => None,
-            };
-            if let Some(status) = event.status.as_ref() {
-                self.status = status.clone();
-            }
-            if self.is_current_document(event.document_epoch, &event.path) {
-                if let Some(state) = self.ocr_states.get_mut(event.page_index) {
-                    let was_done = matches!(event.state, OcrPageState::Done(_));
-                    *state = event.state;
-                    if was_done {
-                        self.update_search_page(ctx, event.page_index);
-                    }
-                    current_ocr_text_changed |= was_done;
-                    if was_done {
-                        if self.chat_ui.state.messages.is_empty() {
-                            self.chat_ui.state.document_context = None;
-                            self.chat_ui.state.context_estimated_tokens = None;
-                            self.chat_ui.state.context_warning = None;
-                        }
-                    }
-                }
-            } else if let Some(tab) = self.tabs.iter_mut().find(|tab| {
-                tab.document_epoch == event.document_epoch && tab.document.path == event.path
-            }) {
-                if let Some(state) = tab.ocr_states.get_mut(event.page_index) {
-                    let was_done = matches!(event.state, OcrPageState::Done(_));
-                    *state = event.state;
-                    if was_done {
-                        if tab.chat_state.messages.is_empty() {
-                            tab.chat_state.document_context = None;
-                            tab.chat_state.context_estimated_tokens = None;
-                            tab.chat_state.context_warning = None;
-                        }
-                    }
-                }
-            }
-            if let Some(error) = error_notice {
-                self.push_error_notice(error);
-            }
+            current_ocr_text_changed |= self.receive_ocr(ctx, event);
         }
-
         if current_ocr_text_changed
-            && liquid_state_needs_ocr(&self.liquid_state)
             && !self.ocr_is_active()
             && has_usable_ocr_text(&self.ocr_states)
         {
+            let rebuild = self.view_mode == DocumentViewMode::LiquidMode2
+                || liquid_state_needs_ocr(&self.liquid_mode2_state);
+            let split = self.review_pdf_split;
             self.liquid_state = LiquidState::Idle;
-            self.liquid_notice_dismissed = false;
-            self.status = "OCR ready; rebuilding Review Mode...".to_owned();
-            self.ensure_liquid_started(ctx);
-        }
-        if current_ocr_text_changed
-            && liquid_state_needs_ocr(&self.liquid_mode2_state)
-            && !self.ocr_is_active()
-            && has_usable_ocr_text(&self.ocr_states)
-        {
             self.liquid_mode2_state = LiquidState::Idle;
             self.reset_liquid_mode2_jobs();
-            self.status = "OCR ready; rebuilding Review Mode...".to_owned();
-            self.ensure_liquid_mode2_started(ctx);
+            self.review_pdf_split = split;
+            self.liquid_notice_dismissed = false;
+            if rebuild {
+                self.ensure_liquid_mode2_started(ctx);
+            } else if self.view_mode == DocumentViewMode::Liquid {
+                self.ensure_liquid_started(ctx);
+            }
         }
         let pending_ocr_finished = self
             .pending_markdown_request
@@ -4788,7 +4712,31 @@ impl PdfEditorApp {
         pages
     }
 
+    fn ocr_hit_rects(&self, hit: &SearchHit, width: f32, height: f32) -> Vec<PdfRect> {
+        let Some(page) = self
+            .ocr_states
+            .get(hit.page_index)
+            .and_then(OcrPageState::page)
+        else {
+            return Vec::new();
+        };
+        let first = page
+            .words
+            .partition_point(|word| word.end <= hit.match_start);
+        merge_text_rects(
+            page.words[first..]
+                .iter()
+                .take_while(|word| word.start < hit.match_end)
+                .map(|word| word.page_rect(width, height)),
+        )
+    }
+
     fn search_hit_rects(&self, document: &LoadedDocument, hit: &SearchHit) -> Vec<PdfRect> {
+        if hit.source == SearchSource::OcrText
+            && let Some(page) = document.pages.get(hit.page_index)
+        {
+            return self.ocr_hit_rects(hit, page.width, page.height);
+        }
         if hit.source != SearchSource::NativeText {
             return Vec::new();
         }
@@ -5886,11 +5834,14 @@ impl PdfEditorApp {
                     },
                 );
                 job.append(&hit.snippet[hit.snippet_match.end..], 0., fmt);
-                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                let galley = bidi::layout(ui, job);
                 ui.painter()
                     .with_clip_rect(rect.intersect(ui.clip_rect()))
                     .galley(at + Vec2::new(0., 14.), galley, self.app_palette().ink);
-                if response.on_hover_text(&hit.snippet).clicked() {
+                if response
+                    .on_hover_text(crate::hebrew::visual_line(&hit.snippet).as_ref())
+                    .clicked()
+                {
                     clicked = Some(i);
                 }
             }
@@ -5903,13 +5854,8 @@ impl PdfEditorApp {
         ui.separator();
         ui.add_space(8.0);
         let ocr_active = self.ocr_is_active();
-        if ui
-            .add_enabled(has_document && !ocr_active, egui::Button::new("Run OCR"))
-            .on_hover_text(LOCAL_OCR_HOVER)
-            .clicked()
-        {
-            self.start_ocr();
-        }
+        self.ocr_language_control(ui);
+        self.draw_local_ocr_button(ui, "Run OCR");
         if ui
             .add_enabled(has_document && !ocr_active, egui::Button::new("OCR PDF"))
             .on_hover_text(LOCAL_OCR_SAVE_HOVER)
@@ -5998,44 +5944,33 @@ impl PdfEditorApp {
         }
 
         let total = self.ocr_states.len();
-        let done = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Done(_)))
-            .count();
-        let running = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Running))
-            .count();
-        let failed = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Failed(_)))
-            .count();
-        let queued = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Pending))
-            .count();
-        let idle = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Idle))
-            .count();
-        if done == 0 && running == 0 && queued == 0 && failed == 0 {
+        let (mut done, mut empty, mut running, mut queued, mut failed) = (0, 0, 0, 0, 0);
+        for state in &self.ocr_states {
+            match state {
+                OcrPageState::Done(page) if !page.trim().is_empty() => done += 1,
+                OcrPageState::Done(_) | OcrPageState::Empty => empty += 1,
+                OcrPageState::Running => running += 1,
+                OcrPageState::Pending => queued += 1,
+                OcrPageState::Failed(_) => failed += 1,
+                OcrPageState::Idle => {}
+            }
+        }
+        let completed = done + failed + empty;
+        if completed + running + queued == 0 {
             ui.label("OCR idle");
             return;
         }
-
-        let completed = done + failed;
         let progress = completed as f32 / total.max(1) as f32;
         let eta = if running > 0 || queued > 0 {
             self.ocr_eta_label(completed, total)
+        } else if failed > 0 {
+            "retry failed pages".to_owned()
+        } else if done == 0 && empty > 0 {
+            "no text found".to_owned()
+        } else if self.ocr_progress.is_some() {
+            "finishing…".to_owned()
         } else if completed >= total {
             "complete".to_owned()
-        } else if failed > 0 {
-            "stopped".to_owned()
         } else {
             "cached".to_owned()
         };
@@ -6048,7 +5983,7 @@ impl PdfEditorApp {
         );
         ui.label(
             RichText::new(format!(
-                "{done} done, {running} running, {queued} queued, {idle} idle, {failed} failed"
+                "{done} with text, {empty} without text, {running} running, {queued} queued, {failed} failed"
             ))
             .color(self.app_palette().muted),
         );
@@ -6062,6 +5997,8 @@ impl PdfEditorApp {
             .iter()
             .enumerate()
             .filter_map(|(page_index, state)| state.text().map(|text| (page_index, text)))
+            .rev()
+            .take(8)
             .collect::<Vec<_>>();
         if completed_pages.is_empty() {
             return;
@@ -6072,7 +6009,7 @@ impl PdfEditorApp {
         egui::ScrollArea::vertical()
             .max_height(220.0)
             .show(ui, |ui| {
-                for (page_index, text) in completed_pages.iter().rev().take(8).rev() {
+                for (page_index, text) in completed_pages.iter().rev() {
                     ui.collapsing(
                         format!("Page {} - {} chars", page_index + 1, text.chars().count()),
                         |ui| {
@@ -6572,37 +6509,34 @@ impl PdfEditorApp {
     }
 
     fn ocr_summary(&self) -> String {
-        if self.ocr_states.is_empty() {
+        let (mut done, mut empty, mut failed) = (0, 0, 0);
+        for state in &self.ocr_states {
+            match state {
+                OcrPageState::Done(_) => done += 1,
+                OcrPageState::Empty => empty += 1,
+                OcrPageState::Failed(_) => failed += 1,
+                _ => {}
+            }
+        }
+        if done + empty + failed == 0 && !self.ocr_is_active() {
             return "OCR idle".to_owned();
         }
-
-        let done = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Done(_)))
-            .count();
-        let running = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Running))
-            .count();
-        let failed = self
-            .ocr_states
-            .iter()
-            .filter(|state| matches!(state, OcrPageState::Failed(_)))
-            .count();
-
-        if running > 0 || done > 0 || failed > 0 {
-            format!("OCR {done}/{}, {failed} failed", self.ocr_states.len())
-        } else {
-            "OCR idle".to_owned()
+        let mut status = format!("OCR {done}/{} pages with text", self.ocr_states.len());
+        if empty != 0 {
+            status.push_str(&format!(", {empty} without text"));
         }
+        if failed != 0 {
+            status.push_str(&format!(", {failed} failed"));
+        }
+        status
     }
 
     fn ocr_is_active(&self) -> bool {
-        self.ocr_states
-            .iter()
-            .any(|state| matches!(state, OcrPageState::Pending | OcrPageState::Running))
+        self.ocr_progress.is_some()
+            || self
+                .ocr_states
+                .iter()
+                .any(|state| matches!(state, OcrPageState::Pending | OcrPageState::Running))
     }
 
     fn ocr_eta_label(&self, completed: usize, total: usize) -> String {
@@ -8611,12 +8545,8 @@ impl PdfEditorApp {
     fn draw_liquid_ocr_actions(&mut self, ui: &mut egui::Ui, ctx: &Context, mode2: bool) {
         ui.horizontal_wrapped(|ui| {
             let ocr_active = self.ocr_is_active();
-            if ui
-                .add_enabled(!ocr_active, egui::Button::new("Run OCR"))
-                .on_hover_text(LOCAL_OCR_HOVER)
-                .clicked()
-            {
-                self.start_ocr();
+            self.ocr_language_control(ui);
+            if self.draw_local_ocr_button(ui, "Run OCR") {
                 ctx.request_repaint_after(RENDER_POLL_INTERVAL);
             }
             if ui
@@ -8683,7 +8613,7 @@ impl PdfEditorApp {
             );
             return Vec::new();
         }
-        if !has_callout {
+        if !has_callout && !crate::hebrew::contains(text) {
             self.add_review_label(
                 ui,
                 egui::Label::new(body_text(text)).wrap().selectable(true),
@@ -8730,7 +8660,7 @@ impl PdfEditorApp {
                 ui.style(),
                 ui.available_width(),
             );
-            (ui.fonts_mut(|fonts| fonts.layout_job(job)), markers)
+            (bidi::layout(ui, job), markers)
         });
         let response = self.add_review_label(
             ui,
@@ -17993,11 +17923,11 @@ mod app_tests {
     fn has_usable_ocr_text_requires_nonblank_done_text() {
         assert!(!has_usable_ocr_text(&[
             OcrPageState::Idle,
-            OcrPageState::Done("   ".to_owned())
+            OcrPageState::Done("   ".into())
         ]));
         assert!(has_usable_ocr_text(&[
             OcrPageState::Failed("missing engine".to_owned()),
-            OcrPageState::Done("Recognized text".to_owned())
+            OcrPageState::Done("Recognized text".into())
         ]));
     }
 

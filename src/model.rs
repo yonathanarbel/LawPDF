@@ -388,19 +388,133 @@ pub struct SearchHit {
     pub block_index: Option<usize>,
 }
 
+/// Boxes use fractions of the displayed page, with a bottom-left origin.
+/// Byte offsets refer to the exact logical UTF-8 string, never its folded copy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OcrWord {
+    pub start: usize,
+    pub end: usize,
+    pub bounds: PdfRect,
+}
+
+impl OcrWord {
+    pub fn from_pixels(
+        range: std::ops::Range<usize>,
+        [x, y, w, h]: [f32; 4],
+        (width, height): (f32, f32),
+    ) -> Option<Self> {
+        if range.is_empty()
+            || ![x, y, w, h, width, height].iter().all(|v| v.is_finite())
+            || width <= 0.
+            || height <= 0.
+            || w <= 0.
+            || h <= 0.
+        {
+            return None;
+        }
+        let bounds = PdfRect::new(
+            (x / width).clamp(0., 1.),
+            (1. - (y + h) / height).clamp(0., 1.),
+            ((x + w) / width).clamp(0., 1.),
+            (1. - y / height).clamp(0., 1.),
+        );
+        (bounds.width() > 0. && bounds.height() > 0.).then_some(Self {
+            start: range.start,
+            end: range.end,
+            bounds,
+        })
+    }
+
+    pub fn page_rect(&self, width: f32, height: f32) -> PdfRect {
+        let r = self.bounds;
+        PdfRect::new(
+            r.left * width,
+            r.bottom * height,
+            r.right * width,
+            r.top * height,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrPage {
+    pub text: std::sync::Arc<str>,
+    #[serde(default, skip_serializing_if = "slice_empty")]
+    pub words: std::sync::Arc<[OcrWord]>,
+    #[serde(default)]
+    pub bilingual: bool,
+}
+
+fn slice_empty(words: &[OcrWord]) -> bool {
+    words.is_empty()
+}
+
+impl From<String> for OcrPage {
+    fn from(text: String) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<&str> for OcrPage {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+}
+
+impl std::ops::Deref for OcrPage {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl OcrPage {
+    pub fn valid_words(&self) -> bool {
+        let mut end = 0;
+        for word in &self.words[..] {
+            let r = word.bounds;
+            if word.start < end
+                || word.start >= word.end
+                || self.text.get(word.start..word.end).is_none()
+                || !(0. <= r.left
+                    && r.left < r.right
+                    && r.right <= 1.
+                    && 0. <= r.bottom
+                    && r.bottom < r.top
+                    && r.top <= 1.)
+            {
+                return false;
+            }
+            end = word.end;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum OcrPageState {
     Idle,
     Pending,
     Running,
-    Done(String),
+    Empty,
+    Done(OcrPage),
     Failed(String),
 }
 
 impl OcrPageState {
     pub fn text(&self) -> Option<&str> {
+        self.page().map(|page| &*page.text)
+    }
+
+    pub fn page(&self) -> Option<&OcrPage> {
         match self {
-            OcrPageState::Done(text) => Some(text),
+            OcrPageState::Done(page) if !page.trim().is_empty() => Some(page),
             _ => None,
         }
     }
@@ -410,6 +524,7 @@ impl OcrPageState {
             OcrPageState::Idle => "idle".to_owned(),
             OcrPageState::Pending => "pending".to_owned(),
             OcrPageState::Running => "running".to_owned(),
+            OcrPageState::Empty => "no text found".to_owned(),
             OcrPageState::Done(_) => "done".to_owned(),
             OcrPageState::Failed(err) => format!("failed: {err}"),
         }

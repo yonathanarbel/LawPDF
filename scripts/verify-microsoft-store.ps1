@@ -60,6 +60,7 @@ try {
         $path=[IO.Path]::GetFullPath($reportedPath)
         if (-not $path.StartsWith($installPrefix,[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Runtime asset is missing or outside the installed package: $field" }
     }
+    & (Join-Path $PSScriptRoot 'verify-windows-ocr.ps1') -Executable $exe -EvidenceDirectory $PackageDirectory
     $aumid="$($installed.PackageFamilyName)!LawPDF"
     $start=Get-StartApps | Where-Object AppID -eq $aumid
     if (-not $start) { throw 'Installed app missing from Start Menu.' }

@@ -73,12 +73,19 @@ impl PdfEditorApp {
         for i in start..end {
             let h = &self.search_state.hits[i];
             let active = self.search_state.selected_hit == Some(i);
-            let boxes = self
-                .search_state
-                .geometry
-                .get(&page)
-                .and_then(|m| m.get(&h.match_start))
-                .filter(|_| h.source == SearchSource::NativeText);
+            let ocr_boxes;
+            let boxes = match h.source {
+                SearchSource::NativeText => self
+                    .search_state
+                    .geometry
+                    .get(&page)
+                    .and_then(|m| m.get(&h.match_start)),
+                SearchSource::OcrText => {
+                    ocr_boxes = self.ocr_hit_rects(h, placement.page_width, placement.page_height);
+                    Some(&ocr_boxes)
+                }
+                SearchSource::ReviewText => None,
+            };
             if active
                 && self.search_state.landing
                 && (geometry_ready || h.source != SearchSource::NativeText)
@@ -240,9 +247,12 @@ impl PdfEditorApp {
         }
         let hit = &self.search_state.hits[self.search_state.selected_hit.unwrap()];
         let label = ui.label(
-            RichText::new(format!("Find · {}", hit.snippet))
-                .color(self.liquid_ink_color())
-                .underline(),
+            RichText::new(format!(
+                "Find · {}",
+                crate::hebrew::visual_line(&hit.snippet)
+            ))
+            .color(self.liquid_ink_color())
+            .underline(),
         );
         if self.search_state.landing {
             scroll_to_passage(ui, label.rect, self.settings.reduce_motion);

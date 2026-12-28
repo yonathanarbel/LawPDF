@@ -46,8 +46,13 @@ pub(super) fn select_text(
             let layout = layout.as_deref().unwrap_or_default().trim();
             let ocr = ocr.get(i).and_then(OcrPageState::text).unwrap_or_default();
             let prefer = should_prefer_ocr_page_text(native, ocr);
+            // Physical x-order is not reading order for Hebrew. Keep the
+            // same logical text as Find, including when deep layout is built.
+            let hebrew = crate::hebrew::contains(native);
             let text = if prefer {
                 ocr
+            } else if hebrew {
+                native
             } else if !layout.is_empty() {
                 layout
             } else if !native.is_empty() {
@@ -57,7 +62,7 @@ pub(super) fn select_text(
             };
             let override_text = !ocr.trim().is_empty()
                 && (native.is_empty() || should_prefer_ocr_page_text(native, ocr.trim()));
-            (text.to_owned(), override_text)
+            (text.to_owned(), override_text || hebrew)
         })
         .unzip()
 }

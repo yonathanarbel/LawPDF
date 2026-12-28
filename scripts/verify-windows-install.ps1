@@ -62,6 +62,7 @@ foreach ($field in @('fasttab_model_path', 'native_model_path', 'native_library_
     }
     $runtimePaths[$field] = $fullPath
 }
+& (Join-Path $PSScriptRoot 'verify-windows-ocr.ps1') -Executable $executable -EvidenceDirectory $EvidenceDirectory
 $evidence = [ordered]@{
     installer_sha256 = $actualHash.ToLowerInvariant()
     executable_sha256 = $executableHash.ToLowerInvariant()
