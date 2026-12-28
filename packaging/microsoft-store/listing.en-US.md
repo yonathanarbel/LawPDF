@@ -1,6 +1,6 @@
 # Microsoft Store listing
 
-This listing accompanies app 0.2.44, Store package 1.2.44.0, under publisher
+This listing accompanies app 0.2.98, Store package 1.2.98.0, under publisher
 John Arbel and Store ID 9MZXSP0C423F. Publication and certification are separate
 from the GitHub release. See `docs/MICROSOFT_STORE.md` for dated submission
 observations and verification boundaries. Existing reading and coffee-panel
@@ -19,7 +19,11 @@ Read the original PDF, search for a passage, highlight important text, leave com
 
 LawPDF saves annotations automatically and includes recovery copies, undo and redo, and visible save status. Choose Save As in the toolbar or press Ctrl+Shift+S to choose a folder and filename; later edits save to that file. Hover over the save status to see the full path. If a save fails, the document remains open so you can decide what to do next.
 
-Reading, annotation, and OCR of scanned pages work locally; OCR uses the text recognizer built into Windows, so there is nothing extra to install. Optional cloud AI, cloud OCR, and narration features require your own provider account and may incur provider charges. They send the selected content needed for the requested feature to the chosen service; review the privacy policy before using confidential material.
+Compare two PDFs side by side. Line up the passages you want to compare and link scrolling, or keep the pages independent. Click a pane to search or zoom in that document.
+
+Read scans on your computer with Windows OCR. LawPDF includes an offline recognizer for English and Hebrew, so you can use it on a new PC without installing an OCR language pack. A Hebrew search automatically selects Hebrew + English for local OCR. You can also choose that option in More. Save a searchable copy to keep the original scan intact.
+
+Optional cloud AI, cloud OCR and cloud narration require your own provider account and may incur charges. They send the content needed for the requested feature to the chosen service. Review the privacy policy before using confidential material.
 
 Optional coffee support: the small cup icon opens Buy Me a Coffee in your browser. Support starts at US$5 per coffee; choose a quantity and review the total before paying. Monthly support is optional. Support unlocks no features or rewards. Microsoft is not the fundraiser or payment provider.
 
@@ -31,11 +35,22 @@ This is a public beta. Verify reconstructed text against the original PDF and re
 - Reconstruct legal reading flow and footnotes with local Review Mode models.
 - Save annotations automatically, with recovery copies and clear save failures.
 - Choose a folder and filename with Save As (Ctrl+Shift+S).
-- Recognize text in scanned PDFs with Windows' built-in OCR and save searchable copies.
+- Search Hebrew text with or without vowel marks, including citations with numbers.
+- Compare two scans with independent zoom and optional linked scrolling.
+- Run local OCR on one or both PDFs and save searchable copies.
 - Receive application updates through Microsoft Store.
 
 ## Suggested category
 Productivity
+
+## What's new in 0.2.98
+Search Hebrew words with or without vowel marks, including in citations with numbers and English titles. On scans, choose Hebrew + English OCR in More or start with a Hebrew search.
+
+Local OCR now retries offline if Windows OCR is missing, fails or returns no text. You can see progress, stop after the current page and retry unread pages. LawPDF warns you if it finds no text.
+
+Compare two scans side by side. Line up the pages, turn on Link scrolling and zoom each PDF independently. Run local OCR on both while you keep reading. Large scans use less memory and page jumps skip work on distant pages.
+
+This update also brings the recent improvements to Review Mode, footnotes, comments, printing and annotation recovery to the Store edition.
 
 ## What's new in 0.2.44
 Review Mode has separate Show footnotes and Show comments controls. Imported
@@ -76,10 +91,12 @@ https://github.com/yonathanarbel/LawPDF
 Free. Optional third-party cloud providers set their own charges.
 
 ## Restricted capability explanation for Microsoft reviewers
-LawPDF is a native Rust/Win32 desktop PDF application, so it requires runFullTrust. It opens PDF files selected by the user, writes annotations to those files, stores recovery data in the user's application-data directory, stores optional provider keys in Windows Credential Manager, and runs its own child executable for PDF processing and native speech. It does not require administrator privileges. The Store build disables the direct-download updater; Microsoft Store owns package updates.
+LawPDF is a native Rust/Win32 desktop PDF application, so it requires runFullTrust. It opens PDF files selected by the user, writes annotations to those files, stores recovery data in the user's application-data directory, stores optional provider keys in Windows Credential Manager, and runs its own child executable for PDF processing and native speech. It also runs the bundled Tesseract executable to read local scans when Windows OCR is unavailable or the user selects Hebrew + English. It does not require administrator privileges. Microsoft Store manages updates and the direct-download updater is disabled.
 
 ## Reviewer instructions
 No LawPDF account or payment is required. Start LawPDF, choose Open PDF, and select a nonconfidential PDF. Read and search the PDF, add an annotation, wait for saved status, close the tab, and reopen the PDF to verify persistence. Review Mode uses the bundled models. Optional network-backed AI features require a user-supplied provider account; they are not needed to test reading, annotation, saving, or local Review Mode. Use only disposable documents during certification tests.
+
+To check local OCR, open a scanned page, choose More, select Hebrew + English OCR for a bilingual page and choose Run local OCR. Search for a visible word with Ctrl+F. To compare, open another PDF, select Side by side, align the pages and turn on Link scrolling. The Local OCR menu can process both documents without a provider account.
 
 To test Save As, annotate a disposable PDF, choose Save As in the toolbar (or press Ctrl+Shift+S), and choose a new folder and filename. Confirm that the tab displays the new name; add another annotation, wait for saved status, close the tab, and reopen the chosen file. Confirm that both annotations are present. Hover over the saved status to inspect its full path.
 

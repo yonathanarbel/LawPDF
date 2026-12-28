@@ -126,15 +126,16 @@ keyring. See [Linux setup](docs/LINUX.md) for details.
   and page-range controls. Both print a separate copy containing current,
   including unsaved, annotations. A Linux queue receipt confirms acceptance by
   CUPS, rather than paper output.
-- **Find the passage you need:** native text selection, search, copy,
-  continuous multi-page viewing, and zoom.
-- **Work with scanned materials:** **Run OCR** reads scanned pages with the text
-  recognizer built into Windows or macOS, or separately installed Tesseract on
-  Linux. Local OCR keeps the page images on your computer. Recognized text feeds search, copying, and
-  Review Mode, and **OCR: save a searchable copy** writes a searchable PDF.
-  On Windows, OCR uses the recognition languages installed with Windows; if none
-  is installed, LawPDF says how to add one. **Cloud OCR** through your own
-  OpenRouter key remains optional.
+- **Find a passage** with Ctrl+F or Command+F. The [0.2.98 Store update](docs/releases/v0.2.98.md)
+  adds Hebrew search with or without vowel marks, including mixed-language citations.
+- **Compare scans** in 0.2.98 by opening both PDFs and choosing **Side by side**.
+  Click a pane to search or zoom it. Line up the pages and choose **Link scrolling**
+  to keep them together, even when one PDF has extra cover pages.
+- **Read scanned materials** with local OCR. Windows and macOS can use their
+  built-in recognizers. Linux uses Tesseract. Windows 0.2.98 adds a bundled
+  offline fallback and **Hebrew + English OCR** under **More**. In a comparison,
+  choose **Local OCR** to read one or both PDFs. **OCR: save a searchable copy**
+  writes a separate PDF. **Cloud OCR** through OpenRouter is optional.
 - **Keep your work:** automatic annotation saving, visible save status,
   undo/redo, recovery copies, and external-file conflict detection. Closing
   waits for pending writes; failed writes keep the document open.

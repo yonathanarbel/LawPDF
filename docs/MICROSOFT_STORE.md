@@ -11,6 +11,15 @@ John Arbel. Microsoft assigned Store ID `9MZXSP0C423F` and package identity
 `JohnArbel.LawPDF_byt1cn7x1mmx2`. The exact manifest identity is recorded in
 `packaging/microsoft-store/identity.json`.
 
+On December 28, 2026 the [public US Store listing](https://apps.microsoft.com/detail/9MZXSP0C423F)
+and Microsoft catalog still offered 0.2.42 (package `1.2.42.0`). The latest
+[direct release](https://github.com/yonathanarbel/LawPDF/releases/tag/v0.2.97)
+at that check was 0.2.97. The [0.2.98 update](releases/v0.2.98.md) uses
+package `1.2.98.0`. Check Partner Center and the published catalog separately
+to confirm submission, certification and availability.
+
+## Earlier submissions
+
 The first submission (package `1.2.34.0`, app 0.2.34) was verified as published
 on September 27, 2026. Submission 2 (`1152921505701986313`, package `1.2.36.0`,
 app 0.2.36) was submitted that day with the revised reading interface, optional
@@ -73,10 +82,6 @@ On October 18, 2026, Microsoft's public Store catalog reported product
 appears to have passed certification and published `1.2.40.0`. A fresh
 installation of that version on the owner's Windows PC has not been verified.
 
-The packaging identity is now `1.2.42.0` for app 0.2.42, which replaces the
-Tesseract-only OCR path with the recognizer built into Windows. That package has
-not been built for, submitted to, or certified by Partner Center.
-
 ## Build and packaging
 
 - Build with `--features microsoft-store`. This disables GitHub update checks,
@@ -92,9 +97,15 @@ not been built for, submitted to, or certified by Partner Center.
   the result, and checks the executable and manifest identity.
 - The package depends on Microsoft's VC++ Desktop runtime framework; Store
   deployment supplies that dependency. Minimum OS is Windows 10 build 19041.
-- Store package version `1.2.42.0` maps to application version `0.2.42`. The package
-  major is nonzero and the fourth component is zero, as Microsoft requires. This
-  packaging identity does not change the application's public-beta status.
+- The packaging and verification scripts derive `1.minor.patch.0` from the Cargo
+  version `0.minor.patch`. The identity file holds only the stable publisher
+  details. A future major release needs a new monotonic version mapping.
+- The Windows workflows build Tesseract from a pinned vcpkg revision and verify
+  checksums for the English and Hebrew models. For manual builds, run
+  `scripts/build-windows-ocr.ps1 -Destination C:\tmp\lawpdf-ocr` in PowerShell
+  with a new destination. Set `$env:LAWPDF_WINDOWS_OCR_DIR` to that directory
+  before staging the portable payload. The Store package requires the engine
+  and both languages. No language download is needed at runtime.
 
 ## Verification boundary
 
@@ -102,7 +113,10 @@ The Store workflow runs the Store regression suite and builds an unsigned MSIX.
 On a disposable GitHub-hosted Windows runner only, it signs a **copy** with a
 temporary test certificate, installs it, verifies package identity, executable
 hash/product/file versions, Start Menu registration, PDF association and required
-native/context runtime. The test package and certificate are removed afterward.
+native/context runtime. The installed app reads English scans with automatic
+engine selection and with the bundled fallback forced. It also reads a mixed
+Hebrew and English scan and checks text and word locations. The test package
+and certificate are removed afterward.
 Only the original unsigned package and evidence are retained for submission.
 
 A passing CI install is not Microsoft certification or a real Store installation.
