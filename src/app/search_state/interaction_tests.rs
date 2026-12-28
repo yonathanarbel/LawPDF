@@ -343,3 +343,93 @@ fn paired_find_results_are_local_to_the_open_search() {
     app.sbs_mode = None;
     assert_eq!(app.sidebar_visible(), old_sidebar);
 }
+
+#[test]
+fn hebrew_find_typing_paste_enter_and_ocr_refresh_preserve_logical_offsets() {
+    let ctx = Context::default();
+    let mut app = reader(&ctx);
+    let doc = app.document.as_mut().unwrap();
+    doc.native_text = vec!["".into(), "החלטת בֵּית הַמִּשְׁפָּט".into(), "בג״ץ 12".into()];
+    doc.text_chars = doc
+        .native_text
+        .iter()
+        .map(|text| {
+            Some(
+                text.chars()
+                    .enumerate()
+                    .map(|(i, ch)| {
+                        let x = 550. - i as f32 * 9.;
+                        PageTextChar {
+                            ch,
+                            rect: Some(PdfRect::new(x, 400., x + 8., 412.)),
+                            font_size: Some(12.),
+                            bold: false,
+                            italic: false,
+                        }
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    app.ocr_states = vec![OcrPageState::Idle; 3];
+    app.focus_search(&ctx);
+    frame(&ctx, &mut app, vec![], egui::Modifiers::NONE);
+    for piece in ["בי", "ת ", "המשפט"] {
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text(piece.into())],
+            egui::Modifiers::NONE,
+        );
+    }
+    settle(&ctx, &mut app, "בית המשפט");
+    assert_eq!(app.search_state.query, "בית המשפט");
+    assert_eq!(app.search_state.hits.len(), 1);
+    assert!(app.local_bilingual());
+    assert!(
+        app.search_state
+            .session
+            .as_ref()
+            .unwrap()
+            .missing_text
+            .contains(&0)
+    );
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.search_state.selected_hit, Some(0));
+    let hit = &app.search_state.hits[0];
+    let doc = app.document.as_ref().unwrap();
+    assert_eq!(
+        &doc.native_text[1][hit.match_start..hit.match_end],
+        "בֵּית הַמִּשְׁפָּט"
+    );
+    assert_eq!(app.search_hit_rects(doc, hit).len(), 1);
+    app.ocr_states[0] = OcrPageState::Done("בית המשפט".into());
+    app.update_search_page(&ctx, 0);
+    settle(&ctx, &mut app, "בית המשפט");
+    assert_eq!(app.search_state.hits.len(), 2);
+    assert_eq!(app.search_state.selected_hit, Some(1));
+    assert!(
+        !app.search_state
+            .session
+            .as_ref()
+            .unwrap()
+            .missing_text
+            .contains(&0)
+    );
+    app.focus_search(&ctx);
+    frame(&ctx, &mut app, vec![], egui::Modifiers::NONE);
+    frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Paste("בג\"ץ".into())],
+        egui::Modifiers::NONE,
+    );
+    settle(&ctx, &mut app, "בג\"ץ");
+    assert_eq!(app.search_state.hits.len(), 1);
+    assert_eq!(app.search_state.hits[0].page_index, 2);
+}

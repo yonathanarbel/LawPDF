@@ -2,9 +2,24 @@
 //! row separately. A mapped galley keeps source characters in logical order
 //! so Find offsets, copying a paragraph and accessibility stay in sync.
 use super::*;
-use crate::hebrew::{contains, line_order, rtl_first};
+use crate::hebrew::{contains, display_char, resolved_order, rtl_first};
 use egui::text::{CCursor, CCursorRange};
-use unicode_bidi::{BidiInfo, Level};
+use unicode_bidi::Level;
+
+/// Preserve the normal label path unless a row needs a right-to-left run.
+pub(super) fn label(ui: &egui::Ui, rich: RichText) -> egui::Label {
+    if !contains(rich.text()) {
+        return egui::Label::new(rich);
+    }
+    let job = egui::WidgetText::from(rich).into_layout_job(
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Center,
+    );
+    let mut job = Arc::unwrap_or_clone(job);
+    job.wrap.max_width = ui.available_width().max(1.);
+    egui::Label::new(layout(ui, job))
+}
 
 pub(super) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<egui::Galley> {
     let original = ui.fonts_mut(|f| f.layout_job(job));
@@ -31,7 +46,8 @@ pub(super) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<egui::Galley> {
         }
         byte += usize::from(placed.ends_with_newline);
         if contains(&line) {
-            let order = line_order(&line, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+            let (order, directions) =
+                resolved_order(&line, Some(if rtl { Level::rtl() } else { Level::ltr() }));
             let mut visual = LayoutJob::default();
             let mut run = String::new();
             let mut style = items[order[0]].1;
@@ -42,7 +58,7 @@ pub(super) fn layout(ui: &egui::Ui, job: LayoutJob) -> Arc<egui::Galley> {
                     run.clear();
                     style = format;
                 }
-                run.push(ch);
+                run.push(display_char(ch, directions[i]));
             }
             visual.append(&run, 0., style.clone());
             let rendered = ui.fonts_mut(|f| f.layout_job(visual));
@@ -122,14 +138,12 @@ pub(super) fn find_field(
     if text.is_empty() {
         return out;
     }
-    let order = line_order(text, None);
+    let (order, directions) = resolved_order(text, None);
     let chars: Vec<_> = text.chars().collect();
-    let bidi = BidiInfo::new(text, None);
-    let directions: Vec<_> = text
-        .char_indices()
-        .map(|(i, _)| bidi.levels[i].is_rtl())
+    let display: String = order
+        .iter()
+        .map(|&i| display_char(chars[i], directions[i]))
         .collect();
-    let display: String = order.iter().map(|&i| chars[i]).collect();
     let color = ui.visuals().widgets.inactive.text_color();
     let font = egui::TextStyle::Body.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(display, font, color);
@@ -212,4 +226,50 @@ pub(super) fn find_field(
     }
     painter.galley(pos, galley, color);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hebrew_glyphs_are_present_and_read_rtl_while_numbers_read_ltr() {
+        let ctx = Context::default();
+        install_eb_garamond(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let text = "סעיף 123 לחוק";
+                let format = TextFormat::simple(FontId::proportional(18.), Color32::BLACK);
+                let mut job = LayoutJob::default();
+                job.append("סעיף ", 0., format.clone());
+                job.append(
+                    "123",
+                    0.,
+                    TextFormat::simple(FontId::proportional(18.), Color32::RED),
+                );
+                job.append(" לחוק", 0., format.clone());
+                assert!(ui.fonts_mut(|f| {
+                    "אבגדהוזחטיכלמנסעפצקרשתךםןףץ"
+                        .chars()
+                        .all(|c| f.has_glyph(&format.font_id, c))
+                }));
+                let galley = layout(ui, job);
+                assert_eq!(galley.text(), text);
+                let row = &galley.rows[0];
+                assert!(row.glyphs[0].pos.x > row.glyphs[1].pos.x);
+                assert!(row.glyphs[0].pos.x > row.glyphs.last().unwrap().pos.x);
+                assert!(
+                    row.glyphs[5].pos.x < row.glyphs[6].pos.x
+                        && row.glyphs[6].pos.x < row.glyphs[7].pos.x
+                );
+                assert!(
+                    row.visuals
+                        .mesh
+                        .vertices
+                        .iter()
+                        .any(|v| v.color == Color32::RED)
+                );
+            });
+        });
+    }
 }

@@ -12,8 +12,21 @@ pub struct LocalJob {
     pub start_page: usize,
     pub bilingual: bool,
     pub cached: Vec<Option<OcrPage>>,
-    pub save: Option<(PathBuf, Vec<(f32, f32)>)>,
+    pub page_sizes: Vec<(f32, f32)>,
+    pub save: Option<PathBuf>,
     pub cancel: Arc<AtomicBool>,
+}
+
+// Scanners often write pixel counts as point sizes. Keep ordinary PDFs at
+// the existing sampling rate, but bound the work for those scans and give
+// unusually small pages enough pixels for the recognizer.
+fn scan_scale(size: (f32, f32)) -> f32 {
+    let side = size.0.max(size.1);
+    if side.is_finite() && side > 0.0 {
+        (side * OCR_RENDER_SCALE).clamp(1720., 2800.) / side
+    } else {
+        OCR_RENDER_SCALE
+    }
 }
 
 impl LocalJob {
@@ -52,6 +65,9 @@ impl LocalJob {
 
     fn run(&self, tx: &Sender<OcrEvent>) -> Result<(bool, String), String> {
         let count = self.cached.len();
+        if count != self.page_sizes.len() {
+            return Err("Page sizes changed. Reopen the PDF before retrying OCR.".into());
+        }
         let mut pages = self
             .cached
             .iter()
@@ -100,7 +116,7 @@ impl LocalJob {
                 )?;
                 let image = dir.path().join("page.png");
                 let result = pdf
-                    .export_page_png(&self.path, i, &image, OCR_RENDER_SCALE)
+                    .export_page_png(&self.path, i, &image, scan_scale(self.page_sizes[i]))
                     .map_err(|e| format!("Could not render the page: {e:#}"))
                     .and_then(|_| recognize(engine, &image));
                 let _ = std::fs::remove_file(&image);
@@ -159,12 +175,26 @@ impl LocalJob {
                 empty.len()
             ));
         }
-        if let Some((path, sizes)) = &self.save {
+        if let Some(path) = &self.save {
             send_ocr_status(tx, self.epoch, &self.path, "Saving searchable copy…".into());
-            crate::pdf_backend::save_with_ocr_pages(&self.path, path, sizes, &pages)
+            crate::pdf_backend::save_with_ocr_pages(&self.path, path, &self.page_sizes, &pages)
                 .map_err(|e| format!("Could not save the searchable copy: {e:#}"))?;
             status.push_str(&format!(" Saved {}.", path.display()));
         }
         Ok((!empty.is_empty(), status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_scale_limits_oversized_scans_without_shrinking_normal_pages() {
+        assert_eq!(scan_scale((612., 792.)), OCR_RENDER_SCALE);
+        assert_eq!(scan_scale((792., 612.)), OCR_RENDER_SCALE);
+        assert!((scan_scale((4960., 7016.)) * 7016. - 2800.).abs() < 0.01);
+        assert!((scan_scale((300., 230.)) * 300. - 1720.).abs() < 0.01);
+        assert_eq!(scan_scale((0., 0.)), OCR_RENDER_SCALE);
     }
 }

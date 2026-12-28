@@ -34,7 +34,7 @@ pub(super) enum FindScope {
 }
 
 enum FindWork {
-    Page(usize, String, Option<Arc<str>>),
+    Page(usize, String, Option<crate::model::OcrPage>),
     Review(Arc<LiquidDocument>),
 }
 enum FindResult {
@@ -72,12 +72,16 @@ impl FindSession {
         let (tx, input) = crossbeam_channel::bounded::<FindWork>(8);
         let (output, rx) = unbounded();
         let needle = query.clone();
+        let hebrew = crate::hebrew::contains(&needle);
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             for job in input {
                 let result = match job {
                     FindWork::Page(page, text, ocr) => {
-                        let missing = text.trim().is_empty() && ocr.is_none();
+                        let missing = text.trim().is_empty()
+                            && ocr.as_ref().is_none_or(|p| {
+                                hebrew && !p.bilingual && !crate::hebrew::contains(&p.text)
+                            });
                         let mut hits = find_hits(&text, &needle, page, SearchSource::NativeText);
                         if let Some(ocr) =
                             ocr.filter(|ocr| !ocr.trim().is_empty() && ocr.trim() != text.trim())
@@ -345,7 +349,7 @@ impl PdfEditorApp {
                 .ocr_states
                 .get(page)
                 .and_then(OcrPageState::page)
-                .map(|page| page.text.clone());
+                .cloned();
             if s.tx.try_send(FindWork::Page(page, text, ocr)).is_ok() {
                 s.inflight += 1;
             }

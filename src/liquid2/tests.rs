@@ -14384,6 +14384,33 @@ fn fast_cache_pointer_restores_complete_document_without_geometry() {
             .unwrap();
     assert_ne!(catboost_pointer, fasttab_pointer);
 
+    let reload = || {
+        load_fast_cached_liquid_mode2_document(
+            &source_path,
+            false,
+            false,
+            Lm2RuntimeChoice::CatBoost,
+        )
+    };
+    std::fs::write(&catboost_pointer, format!("{source_signature}\n")).unwrap();
+    assert!(reload().is_some(), "Keep existing English caches warm");
+    let mut bilingual = document;
+    bilingual.blocks[0].text = "בית המשפט העליון".into();
+    save_cached_lm2_document(&bilingual).unwrap();
+    assert!(
+        reload().is_none(),
+        "Discard pre-upgrade Hebrew reading order"
+    );
+    save_fast_cached_lm2_document(
+        &source_path,
+        false,
+        false,
+        Lm2RuntimeChoice::CatBoost,
+        &bilingual,
+    )
+    .unwrap();
+    assert_eq!(reload().unwrap().blocks[0].text, bilingual.blocks[0].text);
+
     if let Some(path) = lm2_cache_path(&source_signature) {
         let _ = std::fs::remove_file(path);
     }

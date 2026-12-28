@@ -196,6 +196,70 @@ impl Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::OcrWord;
+
+    #[test]
+    fn positioned_copy_preserves_rotated_scans_inherited_images_and_existing_fonts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr/hebrew-scan.pdf");
+        let engine = NativePdfEngine::new().unwrap();
+        let text = "משפט";
+        let page = OcrPage {
+            text: text.into(),
+            words: vec![
+                OcrWord::from_pixels(0..text.len(), [66., 18., 15., 4.], (100., 100.)).unwrap(),
+            ]
+            .into(),
+            bilingual: true,
+        };
+        for angle in [0, 90, 180, 270] {
+            let mut doc = Document::load(&file).unwrap();
+            let id = doc.get_pages()[&1];
+            let page_dict = doc.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+            page_dict.set("Rotate", angle);
+            let parent = page_dict.get(b"Parent").unwrap().as_reference().unwrap();
+            let mut resources = page_dict.remove(b"Resources").unwrap();
+            let fonts = dictionary! {"LawPDFOCR" => dictionary!{
+                "Type"=>"Font", "Subtype"=>"Type1", "BaseFont"=>"Courier"
+            }};
+            resources.as_dict_mut().unwrap().set("Font", fonts);
+            doc.get_object_mut(parent)
+                .unwrap()
+                .as_dict_mut()
+                .unwrap()
+                .set("Resources", resources);
+            let source = dir.path().join(format!("scan-{angle}.pdf"));
+            let output = dir.path().join(format!("searchable-{angle}.pdf"));
+            doc.save(&source).unwrap();
+            let original = engine.render_page(&source, 0, 0.5).unwrap();
+            let size = if angle % 180 == 0 {
+                (612., 792.)
+            } else {
+                (792., 612.)
+            };
+            save_with_ocr_pages(&source, &output, &[size], std::slice::from_ref(&page)).unwrap();
+            let result = engine.render_page(&output, 0, 0.5).unwrap();
+            assert!(
+                original.rgba == result.rgba,
+                "changed pixels at {angle} degrees"
+            );
+            let restored = engine.load_page_text(&output, 0).unwrap();
+            assert!(restored.contains(text), "rotation {angle}: {restored:?}");
+            let copy = Document::load(&output).unwrap();
+            let dict = copy.get_dictionary(copy.get_pages()[&1]).unwrap();
+            let fonts = dict
+                .get(b"Resources")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"Font")
+                .unwrap()
+                .as_dict()
+                .unwrap();
+            assert!(fonts.has(b"LawPDFOCR") && fonts.has(b"LawPDFOCR1"));
+        }
+    }
+
     #[test]
     fn hebrew_searchable_copy_round_trips_without_changing_pixels() {
         let dir = tempfile::tempdir().unwrap();

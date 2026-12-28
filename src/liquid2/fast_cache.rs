@@ -7,6 +7,8 @@ use super::{
     load_cached_lm2_document,
 };
 
+const LOGICAL_ORDER: &str = "logical-hebrew-v1";
+
 pub fn load_fast_cached_liquid_mode2_document(
     path: &Path,
     use_pymupdf_blocks: bool,
@@ -19,9 +21,21 @@ pub fn load_fast_cached_liquid_mode2_document(
         use_pp_footnote_regions,
         runtime_choice,
     )?;
-    let source_signature = std::fs::read_to_string(pointer_path).ok()?;
-    let mut document = load_cached_lm2_document(source_signature.trim())?;
+    let pointer = std::fs::read_to_string(pointer_path).ok()?;
+    let mut lines = pointer.lines();
+    let mut document = load_cached_lm2_document(lines.next()?.trim())?;
     if document.blocks.is_empty() || document.block_source_lines.is_empty() {
+        return None;
+    }
+    // Older pointers can bypass the text hash entirely. Rebuild only the
+    // documents affected by the change from visual to logical glyph order.
+    if lines.next() != Some(LOGICAL_ORDER)
+        && (crate::hebrew::contains(&document.title)
+            || document
+                .blocks
+                .iter()
+                .any(|b| crate::hebrew::contains(&b.text)))
+    {
         return None;
     }
     attach_footnote_links(&mut document);
@@ -46,8 +60,11 @@ pub fn save_fast_cached_lm2_document(
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create LiquidMode2 fast cache: {error}"))?;
     }
-    std::fs::write(path, format!("{}\n", document.source_signature))
-        .map_err(|error| error.to_string())
+    std::fs::write(
+        path,
+        format!("{}\n{LOGICAL_ORDER}\n", document.source_signature),
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn lm2_fast_cache_path(

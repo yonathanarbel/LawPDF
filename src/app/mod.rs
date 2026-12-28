@@ -9,6 +9,7 @@ mod chrome;
 mod citation_copy;
 mod close_ui;
 mod comments_ui;
+mod comparison;
 mod document_opening;
 mod file_drop;
 mod find_paint;
@@ -507,7 +508,10 @@ pub struct PdfEditorApp {
     annotation_list_cache: Option<annotation_list::AnnotationListCache>,
     page_textures: HashMap<usize, PageTexture>,
     sbs_mode: Option<SbsModeState>,
+    sbs_link: Option<comparison::ScrollLink>,
     sbs_pane_states: HashMap<u64, SbsPaneState>,
+    sbs_layouts: HashMap<u64, Arc<comparison::Layout>>,
+    sbs_render_errors: HashMap<(u64, usize), String>,
     sbs_page_textures: HashMap<(u64, usize), PageTexture>,
     sbs_pending_page_renders: HashMap<(u64, usize), PageRenderKey>,
     thumbnail_textures: HashMap<usize, ThumbnailTexture>,
@@ -609,7 +613,7 @@ pub struct PdfEditorApp {
     opening_preview_target: Option<PathBuf>,
     opening_preview: Option<document_opening::OpeningPreview>,
     first_page_open_started: Option<Instant>,
-    open_into_sbs: bool,
+    open_into_sbs: Option<(u64, PathBuf)>,
     recovery_ui: recovery_ui::RecoveryUi,
     save_as: Option<save_as::SaveAsTask>,
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -675,6 +679,10 @@ impl SbsModeState {
 struct SbsPaneState {
     page_index: usize,
     zoom: f32,
+    solo_zoom: f32,
+    viewport: Option<comparison::Viewport>,
+    settle_at: f64,
+    linked_position: Option<f64>,
     scroll_target_page: Option<usize>,
     destination_fraction: Option<(usize, f32)>,
 }
@@ -684,12 +692,12 @@ struct SbsPaneDocument {
     document_epoch: u64,
     path: PathBuf,
     title: String,
-    pages: Vec<(f32, f32)>,
+    layout: Arc<comparison::Layout>,
 }
 
 impl SbsPaneDocument {
     fn page_count(&self) -> usize {
-        self.pages.len()
+        self.layout.len()
     }
 }
 
@@ -1482,7 +1490,10 @@ impl PdfEditorApp {
             annotation_list_cache: None,
             page_textures: HashMap::new(),
             sbs_mode: None,
+            sbs_link: None,
             sbs_pane_states: HashMap::new(),
+            sbs_layouts: HashMap::new(),
+            sbs_render_errors: HashMap::new(),
             sbs_page_textures: HashMap::new(),
             sbs_pending_page_renders: HashMap::new(),
             thumbnail_textures: HashMap::new(),
@@ -1575,7 +1586,7 @@ impl PdfEditorApp {
             opening_preview_target: None,
             opening_preview: None,
             first_page_open_started: None,
-            open_into_sbs: false,
+            open_into_sbs: None,
             recovery_ui: recovery_ui::RecoveryUi::new(ctx, isolated),
             save_as: None,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1772,6 +1783,15 @@ impl PdfEditorApp {
         self.pending_resume_review_block = tab.pending_resume_review_block;
         self.resume_notice = None;
         self.recent_needs_touch = true;
+        if let Some(mode) = &mut self.sbs_mode
+            && !mode.contains(tab.document_epoch)
+        {
+            if self.document_epoch == mode.left_epoch {
+                mode.left_epoch = tab.document_epoch;
+            } else {
+                mode.right_epoch = tab.document_epoch;
+            }
+        }
         self.document_epoch = tab.document_epoch;
         self.view_mode = tab.view_mode;
         self.liquid_state = tab.liquid_state;
@@ -1793,7 +1813,7 @@ impl PdfEditorApp {
         self.pending_thumbnail_renders.clear();
         self.pending_native_text.clear();
         self.pending_text_chars.clear();
-        self.texture_access_counter = tab.texture_access_counter;
+        self.texture_access_counter = self.texture_access_counter.max(tab.texture_access_counter);
         self.last_zoom_change = tab.last_zoom_change;
         self.annotations = tab.annotations;
         self.annotations_dirty = tab.annotations_dirty;
@@ -1836,6 +1856,7 @@ impl PdfEditorApp {
         self.visible_page_ranges = tab.visible_page_ranges;
         self.status = tab.status;
         self.review_source_geometry = tab.review_source_geometry;
+        self.activate_comparison_pane();
 
         ctx.request_repaint();
     }
@@ -1875,14 +1896,6 @@ impl PdfEditorApp {
             );
         }
         self.save_active_tab_state();
-        if let Some(state) = self.sbs_pane_states.get(&target_epoch).copied()
-            && let Some(tab) = self.tabs.get_mut(tab_index)
-        {
-            tab.page_index = state.page_index;
-            tab.zoom = state.zoom;
-            tab.target_zoom = state.zoom;
-            tab.scroll_target_page = state.scroll_target_page;
-        }
         let pane_query = (self.sbs_mode.is_some() && self.search_state.open)
             .then(|| self.search_state.query.clone());
         let tab = self.tabs[tab_index].clone();
@@ -1909,7 +1922,8 @@ impl PdfEditorApp {
             self.exit_sbs_mode(ctx);
             return;
         }
-        if review_ready || self.view_mode == DocumentViewMode::LiquidMode2 {
+        if self.view_mode == DocumentViewMode::LiquidMode2 || (review_ready && self.tabs.len() < 2)
+        {
             let anchor = (self.view_mode == DocumentViewMode::LiquidMode2)
                 .then_some(self.search_state.review_anchor)
                 .flatten();
@@ -1944,22 +1958,25 @@ impl PdfEditorApp {
             else {
                 return;
             };
-            self.request_document_open(path, ctx, false);
-            self.open_into_sbs = true;
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            if self.tab_index_for_path(&path).is_some() {
+                self.push_info_notice("Choose a different PDF for the second pane.");
+            } else if self.request_document_open(path.clone(), ctx, false) {
+                self.open_into_sbs = Some((self.document_epoch, path));
+            }
             return;
         }
 
-        if self.tabs.len() < 2 {
-            self.status = "SbS mode needs two different PDFs.".to_owned();
-            return;
-        }
-
-        self.save_active_tab_state();
         let active_epoch = self.document_epoch;
         let Some(peer_epoch) = sbs_peer_epoch(&self.tabs, active_epoch) else {
             self.status = "SbS mode needs two different PDFs.".to_owned();
             return;
         };
+        self.begin_comparison(active_epoch, peer_epoch, ctx);
+    }
+
+    fn begin_comparison(&mut self, active_epoch: u64, peer_epoch: u64, ctx: &Context) {
+        self.save_active_tab_state();
         self.sbs_mode = Some(SbsModeState {
             left_epoch: active_epoch,
             right_epoch: peer_epoch,
@@ -1967,13 +1984,13 @@ impl PdfEditorApp {
         self.seed_sbs_pane_state(active_epoch);
         self.seed_sbs_pane_state(peer_epoch);
         self.set_view_mode(DocumentViewMode::Pdf, ctx);
-        self.status =
-            "SbS mode: click either pane to direct page and zoom controls to it.".to_owned();
+        self.activate_comparison_pane();
+        self.status = "Click either PDF to use Find, page and zoom controls there.".to_owned();
         ctx.request_repaint();
     }
 
     fn exit_sbs_mode(&mut self, ctx: &Context) {
-        self.sbs_mode = None;
+        self.forget_comparison();
         self.scroll_target_page = Some(self.page_index);
         self.pending_document_scroll_offset = None;
         self.document_viewport_state = None;
@@ -1996,9 +2013,18 @@ impl PdfEditorApp {
             document_epoch,
             SbsPaneState {
                 page_index: tab.page_index,
-                zoom: normalized_pdf_zoom(tab.target_zoom),
+                zoom: 1.,
+                solo_zoom: normalized_pdf_zoom(tab.target_zoom),
+                viewport: None,
+                settle_at: 0.,
+                linked_position: None,
                 scroll_target_page: Some(tab.page_index),
-                destination_fraction: None,
+                destination_fraction: tab.pending_resume_fraction.or_else(|| {
+                    tab.visible_page_ranges
+                        .iter()
+                        .find(|v| v.page_index == tab.page_index)
+                        .map(|v| (tab.page_index, v.top_fraction))
+                }),
             },
         );
     }
@@ -2012,23 +2038,33 @@ impl PdfEditorApp {
             return;
         };
         self.switch_to_tab(tab_index, ctx);
-        self.status = format!(
-            "SbS controls now apply to {}.",
-            self.tabs[tab_index].title()
-        );
+        self.status = format!("Reading {}.", self.tabs[tab_index].title());
     }
 
     fn repair_sbs_mode_after_tab_change(&mut self) {
         let Some(mode) = self.sbs_mode else {
             return;
         };
+        if mode.left_epoch != mode.right_epoch
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.document_epoch == mode.left_epoch)
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.document_epoch == mode.right_epoch)
+        {
+            return;
+        }
         let epochs = self
             .tabs
             .iter()
             .map(|tab| tab.document_epoch)
             .collect::<Vec<_>>();
         let Some(repaired) = repaired_sbs_mode(mode, &epochs) else {
-            self.sbs_mode = None;
+            self.forget_comparison();
+            self.scroll_target_page = Some(self.page_index);
             return;
         };
         self.sbs_mode = Some(repaired);
@@ -2085,6 +2121,16 @@ impl PdfEditorApp {
         self.render_tx
             .set_live_documents(self.tabs.iter().map(|tab| tab.document_epoch));
         self.sbs_pane_states.remove(&closing_epoch);
+        self.sbs_layouts.remove(&closing_epoch);
+        self.sbs_render_errors
+            .retain(|(epoch, _), _| *epoch != closing_epoch);
+        if self
+            .open_into_sbs
+            .as_ref()
+            .is_some_and(|(epoch, _)| *epoch == closing_epoch)
+        {
+            self.open_into_sbs = None;
+        }
         self.pending_accessible_text
             .retain(|(epoch, _)| *epoch != closing_epoch);
         self.text_char_errors
@@ -2150,7 +2196,10 @@ impl PdfEditorApp {
         self.target_zoom = zoom;
         self.page_textures.clear();
         self.sbs_mode = None;
+        self.sbs_link = None;
         self.sbs_pane_states.clear();
+        self.sbs_layouts.clear();
+        self.sbs_render_errors.clear();
         self.sbs_page_textures.clear();
         self.sbs_pending_page_renders.clear();
         self.thumbnail_textures.clear();
@@ -3048,12 +3097,6 @@ impl PdfEditorApp {
 
         let pdf_path = document.path.clone();
         let page_count = document.page_count;
-        let page_sizes = document
-            .pages
-            .iter()
-            .map(|page| (page.width, page.height))
-            .collect::<Vec<_>>();
-
         let default = sidecar_path_for_export(&pdf_path, "ocr", "pdf");
         let file_name = default
             .file_name()
@@ -3070,10 +3113,18 @@ impl PdfEditorApp {
             self.start_local_for(
                 self.document_epoch,
                 self.local_bilingual(),
-                Some((destination, page_sizes)),
+                Some(destination),
             );
             return;
         };
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let page_sizes = document
+            .pages
+            .iter()
+            .map(|page| (page.width, page.height))
+            .collect::<Vec<_>>();
         self.ocr_states.resize(page_count, OcrPageState::Idle);
         let initial_ocr_text = self
             .ocr_states
@@ -3165,7 +3216,7 @@ impl PdfEditorApp {
             self.pending_document_opens.clear();
             self.opening_preview_target = None;
             self.opening_preview = None;
-            self.open_into_sbs = false;
+            self.open_into_sbs = None;
             self.push_error_notice(
                 "The PDF worker stopped while opening a document. Your recovery files were kept.",
             );
@@ -3176,6 +3227,7 @@ impl PdfEditorApp {
         }
         self.page_rotation_in_flight = false;
         self.pending_page_renders.clear();
+        self.sbs_pending_page_renders.clear();
         self.pending_thumbnail_renders.clear();
         self.pending_native_text.clear();
         self.pending_accessible_text.clear();
@@ -3256,6 +3308,7 @@ impl PdfEditorApp {
                         .remove(&(document_epoch, path.clone()));
                     match result {
                         Ok(enriched) => {
+                            self.sbs_layouts.remove(&document_epoch);
                             if let Some(tab) = self.tabs.iter_mut().find(|tab| {
                                 tab.document_epoch == document_epoch && tab.document.path == path
                             }) {
@@ -3359,17 +3412,20 @@ impl PdfEditorApp {
                     result,
                 } => {
                     let sbs_cache_key = (key.document_epoch, key.page_index);
-                    let is_sbs_render = self.sbs_pending_page_renders.contains_key(&sbs_cache_key);
-                    if is_sbs_render {
+                    if !key.editor_annotations {
                         if self.sbs_pending_page_renders.get(&sbs_cache_key) != Some(&key) {
                             continue;
                         }
-                        if self
-                            .sbs_pending_page_renders
-                            .get(&sbs_cache_key)
-                            .is_some_and(|pending_key| *pending_key == key)
+                        self.sbs_pending_page_renders.remove(&sbs_cache_key);
+                        if !self
+                            .sbs_mode
+                            .is_some_and(|mode| mode.contains(key.document_epoch))
+                            || !self.tabs.iter().any(|tab| {
+                                tab.document_epoch == key.document_epoch
+                                    && tab.document.path == path
+                            })
                         {
-                            self.sbs_pending_page_renders.remove(&sbs_cache_key);
+                            continue;
                         }
                         match result {
                             Ok(rendered) => self.install_sbs_page_texture(
@@ -3379,7 +3435,7 @@ impl PdfEditorApp {
                                 render_zoom,
                                 render_scale,
                             ),
-                            Err(error) => self.push_error_notice(error),
+                            Err(error) => self.comparison_render_error(sbs_cache_key, error),
                         }
                         ctx.request_repaint();
                         continue;
@@ -3497,6 +3553,13 @@ impl PdfEditorApp {
                             if let Some(document) = self.document.as_mut() {
                                 if let Some(slot) = document.text_chars.get_mut(page_index) {
                                     *slot = Some(chars.into());
+                                    if let Some(page) =
+                                        self.ocr_states.get(page_index).and_then(OcrPageState::page)
+                                    {
+                                        selection_state::install_scan_chars(
+                                            document, page_index, page, None,
+                                        );
+                                    }
                                     ctx.request_repaint();
                                 }
                             }
@@ -3775,6 +3838,13 @@ impl PdfEditorApp {
             self.scroll_target_page = Some(page_index);
             self.thumbnail_scroll_target = Some(page_index);
             self.status = message;
+        }
+        self.sbs_layouts.remove(&document_epoch);
+        self.sbs_render_errors
+            .retain(|(epoch, _), _| *epoch != document_epoch);
+        if let Some(state) = self.sbs_pane_states.get_mut(&document_epoch) {
+            state.scroll_target_page = Some(state.page_index);
+            state.viewport = None;
         }
         self.sbs_page_textures
             .retain(|(epoch, _), _| *epoch != document_epoch);
@@ -5138,6 +5208,10 @@ impl PdfEditorApp {
     }
 
     fn remember_pdf_zoom(&mut self, zoom: f32) {
+        // Comparison zoom is relative to a pane, not the solo PDF.
+        if self.sbs_mode.is_some() {
+            return;
+        }
         let zoom = normalized_pdf_zoom(zoom);
         let document_path = self.document.as_ref().map(|document| document.path.clone());
         let mut changed = false;
@@ -5191,6 +5265,24 @@ impl PdfEditorApp {
     }
 
     fn fit_current_page(&mut self, viewport: Vec2, whole_page: bool) {
+        if self.sbs_mode.is_some() {
+            let zoom = self
+                .sbs_pane_states
+                .get(&self.document_epoch)
+                .and_then(|s| s.viewport)
+                .zip(self.sbs_layouts.get(&self.document_epoch))
+                .filter(|(_, layout)| whole_page && self.page_index < layout.len())
+                .map_or(1., |(v, layout)| {
+                    let width = layout.display_width(v.size.x, 1.);
+                    let height = layout.page(self.page_index, width).display_size.y;
+                    ((v.size.y - 2. * SBS_PAGE_MARGIN) / height).min(1.)
+                });
+            self.set_pointer_zoom(zoom);
+            if whole_page {
+                self.scroll_target_page = Some(self.page_index);
+            }
+            return;
+        }
         let Some(page) = self
             .document
             .as_ref()
@@ -5741,14 +5833,22 @@ impl PdfEditorApp {
             if ui
                 .add_enabled(
                     has_document
-                        && self
-                            .search_state
-                            .hits
-                            .iter()
-                            .any(|h| h.source == SearchSource::NativeText),
+                        && self.sbs_mode.is_none()
+                        && self.search_state.hits.iter().any(|h| {
+                            h.source == SearchSource::NativeText
+                                || (h.source == SearchSource::OcrText
+                                    && self
+                                        .ocr_states
+                                        .get(h.page_index)
+                                        .and_then(OcrPageState::page)
+                                        .is_some_and(|p| !p.words.is_empty()))
+                        }),
                     egui::Button::new("Annotate"),
                 )
-                .on_hover_text("Add permanent highlight annotations to exact PDF matches")
+                .on_hover_text(
+                    "Highlight matches on the PDF. OCR matches highlight the recognized words.",
+                )
+                .on_disabled_hover_text("Open Solo to annotate a PDF with located matches.")
                 .clicked()
             {
                 self.add_search_highlights(ui.ctx());
@@ -5805,7 +5905,7 @@ impl PdfEditorApp {
                     ui.painter().vline(
                         rect.left() + 1.,
                         rect.y_range(),
-                        Stroke::new(2., self.app_palette().accent),
+                        Stroke::new(2.0_f32, self.app_palette().accent),
                     );
                 }
                 let at = rect.left_top() + Vec2::new(7., 2.);
@@ -6013,12 +6113,13 @@ impl PdfEditorApp {
                     ui.collapsing(
                         format!("Page {} - {} chars", page_index + 1, text.chars().count()),
                         |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(text_preview(text, 900)).size(13.0).color(self.app_palette().ink),
-                                )
-                                .wrap(),
+                            let job = LayoutJob::simple(
+                                text_preview(text, 900),
+                                FontId::proportional(13.),
+                                self.app_palette().ink,
+                                ui.available_width(),
                             );
+                            ui.add(egui::Label::new(bidi::layout(ui, job)).wrap());
                         },
                     );
                 }
@@ -8766,7 +8867,8 @@ impl PdfEditorApp {
         if part {
             ui.add_space(36.0);
             ui.add(
-                egui::Label::new(
+                bidi::label(
+                    ui,
                     RichText::new(display)
                         .size(if canonical { 21.0 } else { 23.0 } * scale)
                         .strong()
@@ -8788,7 +8890,8 @@ impl PdfEditorApp {
         } else if primary {
             ui.add_space(26.0);
             ui.add(
-                egui::Label::new(
+                bidi::label(
+                    ui,
                     RichText::new(display)
                         .size(18.5 * scale)
                         .strong()
@@ -8800,7 +8903,8 @@ impl PdfEditorApp {
         } else {
             ui.add_space(18.0);
             ui.add(
-                egui::Label::new(
+                bidi::label(
+                    ui,
                     RichText::new(display)
                         .size(15.5 * scale)
                         .strong()
@@ -8927,7 +9031,8 @@ impl PdfEditorApp {
                         });
                     } else {
                         ui.add(
-                            egui::Label::new(
+                            bidi::label(
+                                ui,
                                 RichText::new(&block.text)
                                     .size(17.0 * s)
                                     .italics()
@@ -8964,7 +9069,8 @@ impl PdfEditorApp {
             LiquidBlockRole::Lead => {
                 ui.add_space(2.0);
                 ui.add(
-                    egui::Label::new(
+                    bidi::label(
+                        ui,
                         RichText::new(&block.text)
                             .size(20.0 * s)
                             .color(self.liquid_ink_color()),
@@ -8997,7 +9103,8 @@ impl PdfEditorApp {
             LiquidBlockRole::AuthorInfo => {
                 ui.add_space(4.0);
                 ui.add(
-                    egui::Label::new(
+                    bidi::label(
+                        ui,
                         RichText::new(&block.text)
                             .size(15.0 * s)
                             .italics()
@@ -9049,7 +9156,8 @@ impl PdfEditorApp {
                 );
                 ui.add_space(1.0);
                 ui.add(
-                    egui::Label::new(
+                    bidi::label(
+                        ui,
                         RichText::new(text)
                             .size(14.0 * s)
                             .italics()
@@ -9072,7 +9180,8 @@ impl PdfEditorApp {
                 egui::Layout::top_down(Align::RIGHT),
                 |ui| {
                     ui.add(
-                        egui::Label::new(
+                        bidi::label(
+                            ui,
                             RichText::new(label)
                                 .size(12.0 * self.liquid_text_scale)
                                 .strong()
@@ -9084,7 +9193,8 @@ impl PdfEditorApp {
             );
             ui.add_space(12.0);
             ui.add(
-                egui::Label::new(
+                bidi::label(
+                    ui,
                     RichText::new(body)
                         .size(16.0 * self.liquid_text_scale)
                         .color(self.liquid_ink_color()),
@@ -9114,7 +9224,8 @@ impl PdfEditorApp {
             );
             ui.add_space(8.0);
             ui.add(
-                egui::Label::new(
+                bidi::label(
+                    ui,
                     RichText::new(item.body)
                         .size(17.0 * self.liquid_text_scale)
                         .color(self.liquid_ink_color()),
@@ -9156,7 +9267,8 @@ impl PdfEditorApp {
                     ui.add_space(3.0);
                 }
                 ui.add(
-                    egui::Label::new(
+                    bidi::label(
+                        ui,
                         RichText::new(body_text)
                             .size(17.0 * self.liquid_text_scale)
                             .color(self.liquid_ink_color()),
@@ -9248,7 +9360,8 @@ impl PdfEditorApp {
                             );
                         } else {
                             ui.add(
-                                egui::Label::new(
+                                bidi::label(
+                                    ui,
                                     RichText::new(&body)
                                         .size(14.0)
                                         .color(self.liquid_muted_color()),
@@ -9621,6 +9734,9 @@ impl PdfEditorApp {
     fn draw_document(&mut self, ctx: &Context) {
         self.text_box_action_rect = None;
         self.comment_action_rect = None;
+        if self.sbs_mode.is_some() {
+            self.draw_comparison_controls(ctx);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(self.app_palette().canvas))
             .show(ctx, |ui| {
@@ -10235,35 +10351,10 @@ impl PdfEditorApp {
             return;
         };
 
-        let documents = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                let doc = if tab.document_epoch == self.document_epoch {
-                    self.document.as_ref().unwrap_or(&tab.document)
-                } else {
-                    &tab.document
-                };
-                SbsPaneDocument {
-                    document_epoch: tab.document_epoch,
-                    path: doc.path.clone(),
-                    title: tab.title(),
-                    pages: doc.pages.iter().map(|p| (p.width, p.height)).collect(),
-                }
-            })
-            .collect::<Vec<_>>();
-        let Some(left_document) = documents
-            .iter()
-            .find(|document| document.document_epoch == mode.left_epoch)
-            .cloned()
-        else {
+        let Some(left_document) = self.comparison_document(mode.left_epoch) else {
             return;
         };
-        let Some(right_document) = documents
-            .iter()
-            .find(|document| document.document_epoch == mode.right_epoch)
-            .cloned()
-        else {
+        let Some(right_document) = self.comparison_document(mode.right_epoch) else {
             return;
         };
 
@@ -10293,7 +10384,6 @@ impl PdfEditorApp {
                 SbsSide::Left,
                 &left_document,
                 left_state,
-                &documents,
                 mode.right_epoch,
                 self.document_epoch == mode.left_epoch,
             ));
@@ -10303,15 +10393,20 @@ impl PdfEditorApp {
                 SbsSide::Right,
                 &right_document,
                 right_state,
-                &documents,
                 mode.left_epoch,
                 self.document_epoch == mode.right_epoch,
             ));
         });
 
-        let (Some(left_output), Some(right_output)) = (left_output, right_output) else {
+        let (Some(mut left_output), Some(mut right_output)) = (left_output, right_output) else {
             return;
         };
+        self.follow_comparison_scroll(
+            ctx,
+            mode,
+            [left_state, right_state],
+            [&mut left_output.state, &mut right_output.state],
+        );
         self.apply_sbs_pane_output(mode.left_epoch, left_output);
         self.apply_sbs_pane_output(mode.right_epoch, right_output);
 
@@ -10387,14 +10482,17 @@ impl PdfEditorApp {
             .find(|tab| tab.document_epoch == document_epoch)
         {
             tab.page_index = output.state.page_index;
-            tab.zoom = output.state.zoom;
-            tab.target_zoom = output.state.zoom;
             tab.scroll_target_page = output.state.scroll_target_page;
         }
         if document_epoch == self.document_epoch {
+            if self.page_index != output.state.page_index {
+                self.thumbnail_scroll_target = Some(output.state.page_index);
+            }
             self.page_index = output.state.page_index;
             self.scroll_target_page = output.state.scroll_target_page;
-            self.thumbnail_scroll_target = Some(output.state.page_index);
+            if (self.zoom - output.state.zoom).abs() > f32::EPSILON {
+                self.set_pointer_zoom(output.state.zoom);
+            }
         }
     }
 
@@ -10406,16 +10504,16 @@ impl PdfEditorApp {
         side: SbsSide,
         document: &SbsPaneDocument,
         mut state: SbsPaneState,
-        documents: &[SbsPaneDocument],
         other_epoch: u64,
         focused: bool,
     ) -> SbsPaneOutput {
         let mut replacement_epoch = None;
         let mut open_solo = false;
         let mut page_clicked = false;
+        let mut fit_clicked = false;
         let mut clicked_link = None;
         let pane_stroke = if focused {
-            Stroke::new(2.0_f32, Color32::from_rgb(167, 113, 50))
+            Stroke::new(1.0_f32, self.app_palette().accent)
         } else {
             Stroke::new(1.0_f32, self.app_palette().rule)
         };
@@ -10427,31 +10525,68 @@ impl PdfEditorApp {
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 ui.horizontal(|ui| {
-                    let picker_width = (ui.available_width() - 150.0).clamp(110.0, 280.0);
+                    let progress = self
+                        .local_ocr_jobs
+                        .get(&document.document_epoch)
+                        .map(|job| job.completed);
+                    let available = ui.available_width();
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    let show_count = available >= 260.;
+                    let show_fit = available >= 186.;
+                    let reserve = 51.
+                        + (if show_fit { 34. } else { 0. })
+                        + (if show_count { 88. } else { 0. })
+                        + if progress.is_some() {
+                            if available >= 470. { 102. } else { 42. }
+                        } else if available >= 470. {
+                            55.
+                        } else {
+                            0.
+                        };
+                    let picker_width = (available - reserve).clamp(44., 320.);
                     let mut selected_epoch = document.document_epoch;
-                    let picker = egui::ComboBox::from_id_salt(("sbs-document", side))
-                        .width(picker_width)
-                        .selected_text(compact_sbs_title(&document.title))
-                        .show_ui(ui, |ui| {
-                            for candidate in documents {
-                                if candidate.document_epoch == other_epoch {
-                                    continue;
-                                }
-                                ui.selectable_value(
-                                    &mut selected_epoch,
-                                    candidate.document_epoch,
-                                    compact_sbs_title(&candidate.title),
-                                )
-                                .on_hover_text(candidate.path.display().to_string());
-                            }
-                        });
-                    picker
-                        .response
-                        .on_hover_text("Choose which open PDF appears in this pane");
+                    // ComboBox::width is a minimum. Bound its layout so a long
+                    // title cannot push the second scan outside a narrow pane.
+                    let picker = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(picker_width, 24.),
+                            egui::Layout::left_to_right(Align::Center),
+                            |ui| {
+                                egui::ComboBox::from_id_salt(("sbs-document", side))
+                                    .width(picker_width)
+                                    .truncate()
+                                    .selected_text(crate::hebrew::file_label(&compact_sbs_title(
+                                        &document.title,
+                                    )))
+                                    .show_ui(ui, |ui| {
+                                        for candidate in &self.tabs {
+                                            if candidate.document_epoch == other_epoch {
+                                                continue;
+                                            }
+                                            ui.selectable_value(
+                                                &mut selected_epoch,
+                                                candidate.document_epoch,
+                                                crate::hebrew::file_label(&compact_sbs_title(
+                                                    &candidate.title(),
+                                                )),
+                                            )
+                                            .on_hover_text(
+                                                candidate.document.path.display().to_string(),
+                                            );
+                                        }
+                                    })
+                            },
+                        )
+                        .inner;
+                    picker.response.on_hover_text(format!(
+                        "Choose an open PDF\n{}",
+                        crate::hebrew::file_label(&document.title)
+                    ));
                     if selected_epoch != document.document_epoch {
                         replacement_epoch = Some(selected_epoch);
                     }
 
+                    if show_count {
                     ui.label(
                         RichText::new(format!(
                             "{} / {}",
@@ -10464,7 +10599,23 @@ impl PdfEditorApp {
                         .color(self.app_palette().muted),
                     )
                     .on_hover_text("Current page in this pane");
-                    if focused {
+                    }
+                    if let Some(completed) = progress {
+                        let label = if available >= 470. {
+                            format!("OCR {completed}/{}", document.page_count())
+                        } else {
+                            "OCR".to_owned()
+                        };
+                        if ui
+                            .small_button(label)
+                            .on_hover_text(
+                                "Click to stop OCR after this page and keep recognized text",
+                            )
+                            .clicked()
+                        {
+                            self.stop_local_ocr(document.document_epoch);
+                        }
+                    } else if available >= 470. && focused {
                         ui.label(
                             RichText::new("ACTIVE")
                                 .small()
@@ -10472,6 +10623,15 @@ impl PdfEditorApp {
                                 .color(self.app_palette().accent),
                         )
                         .on_hover_text("Toolbar controls apply to this pane");
+                    }
+                    if show_fit
+                        && ui
+                            .small_button("Fit")
+                            .on_hover_text("Fit each page to this pane (Ctrl+2)")
+                            .clicked()
+                    {
+                        state.zoom = 1.;
+                        fit_clicked = true;
                     }
                     if ui
                         .small_button("Solo")
@@ -10482,14 +10642,28 @@ impl PdfEditorApp {
                     }
                 });
                 ui.separator();
-                (page_clicked, clicked_link) = self.draw_sbs_pages(ui, ctx, document, &mut state);
+                // Global, document-specific identity keeps the scroll state when panes swap.
+                (page_clicked, clicked_link) = ui
+                    .scope_builder(
+                        egui::UiBuilder::new().id(("comparison", document.document_epoch)),
+                        |ui| self.draw_sbs_pages(ui, ctx, document, &mut state),
+                    )
+                    .inner;
             });
 
-        let pane_pressed =
-            pane.response.hovered() && ctx.input(|input| input.pointer.primary_pressed());
+        let pane_pressed = ctx.input(|input| {
+            input.pointer.primary_pressed()
+                && input
+                    .pointer
+                    .interact_pos()
+                    .is_some_and(|p| pane.response.rect.contains(p))
+        }) && ui.rect_contains_pointer(pane.response.rect);
         SbsPaneOutput {
             state,
-            focus_requested: page_clicked || pane_pressed || replacement_epoch.is_some(),
+            focus_requested: page_clicked
+                || pane_pressed
+                || fit_clicked
+                || replacement_epoch.is_some(),
             replacement_epoch,
             open_solo,
             clicked_link,
@@ -10507,251 +10681,275 @@ impl PdfEditorApp {
         scroll_style.floating = false;
         scroll_style.bar_width = 9.0;
         scroll_style.handle_min_length = 42.0;
-        let requested_page = state.scroll_target_page;
-        let mut closest_page = state
-            .page_index
-            .min(document.page_count().saturating_sub(1));
-        let mut closest_distance = f32::MAX;
-        let mut page_clicked = false;
-        let mut clicked_link = None;
-
-        let mut find_visible = vec![];
-        let output = egui::ScrollArea::both()
-            .id_salt(("sbs-pages", document.document_epoch))
+        let bar_width = scroll_style.allocated_width();
+        let mut size = (ui.available_size() - Vec2::new(bar_width, 0.)).max(Vec2::splat(1.));
+        let layout = &document.layout;
+        let epoch = document.document_epoch;
+        let focused = epoch == self.document_epoch;
+        let under_pointer = ui.rect_contains_pointer(ui.available_rect_before_wrap());
+        let (now, pointer, delta) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.zoom_delta()));
+        let pointer_zoom = under_pointer && (delta - 1.).abs() > f32::EPSILON;
+        if pointer_zoom {
+            state.zoom = normalized_pdf_zoom(state.zoom * delta);
+        }
+        let width = layout.display_width(size.x, state.zoom);
+        let horizontal = width + 2. * SBS_PAGE_MARGIN > size.x + 0.5;
+        if horizontal {
+            size.y = (size.y - bar_width).max(1.);
+        }
+        let mut scroll = egui::ScrollArea::both()
+            .hscroll(horizontal)
+            .id_salt(("sbs-pages", epoch))
             .auto_shrink([false, false])
             .scroll_bar_visibility(
                 egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-            )
-            .show_viewport(ui, |ui, viewport| {
-                let max_page_width = document
-                    .pages
-                    .iter()
-                    .map(|(width, _)| *width)
-                    .fold(1.0_f32, f32::max);
-                let fit_scale = sbs_fit_scale(viewport.width(), max_page_width);
-                let display_zoom = state.zoom * fit_scale;
-                let mut content_height = SBS_PAGE_MARGIN;
-                let mut max_display_width = 1.0_f32;
-                let layouts = document
-                    .pages
-                    .iter()
-                    .map(|(page_width, page_height)| {
-                        let display_size =
-                            Vec2::new(page_width * display_zoom, page_height * display_zoom);
-                        let top = content_height;
-                        content_height += display_size.y + DOCUMENT_PAGE_GAP;
-                        max_display_width = max_display_width.max(display_size.x);
-                        (top, display_size, *page_width, *page_height)
+            );
+        let mut anchor = None;
+        let mut target = state.scroll_target_page.take();
+        let destination = state.destination_fraction.take();
+        if let Some(old) = state.viewport {
+            if focused
+                && let Some(page) = self.landing_page()
+                && !layout
+                    .visible(
+                        Rect::from_min_size(old.offset.to_pos2(), old.size),
+                        old.width,
+                    )
+                    .contains(&page)
+            {
+                target = Some(page);
+            }
+            if (width - old.width).abs() > 0.1 || (old.size - size).length_sq() > 0.1 {
+                let pointer = pointer
+                    .filter(|_| pointer_zoom)
+                    .map(|p| p - ui.min_rect().min);
+                anchor = Some(layout.reanchor(old, size, width, pointer));
+                state.settle_at = now + 0.14;
+            }
+        }
+        if let Some(pos) = state.linked_position.take()
+            && !pointer_zoom
+        {
+            let y = layout.offset_for_position(pos, width);
+            anchor = Some(
+                Vec2::new(state.viewport.map_or(0., |v| v.offset.x), y)
+                    .clamp(Vec2::ZERO, layout.size(width, size) - size),
+            );
+        }
+        if let Some(page) = target.filter(|&i| i < layout.len()) {
+            // Jump directly to a page instead of queuing all the intervening scans.
+            let metrics = layout.page(page, width);
+            let y = if let Some((_, fraction)) = destination.filter(|(i, _)| *i == page) {
+                metrics.top + fraction.clamp(0., 1.) * metrics.display_size.y
+            } else {
+                metrics.top - SBS_PAGE_MARGIN
+            };
+            let x = state.viewport.map_or(0., |v| v.offset.x);
+            anchor = Some(Vec2::new(x, y).clamp(Vec2::ZERO, layout.size(width, size) - size));
+        }
+        if let Some(offset) = anchor {
+            // A pending fling or earlier Find animation must not undo a jump.
+            let id = ui.make_persistent_id(egui::Id::new(("sbs-pages", epoch)));
+            egui::scroll_area::State::default().store(ctx, id);
+            scroll = scroll.scroll_offset(offset);
+        }
+
+        let mut page_clicked = pointer_zoom;
+        let mut clicked_link = None;
+        let mut find_visible = vec![];
+        let mut actual_width = width;
+        let output = scroll.show_viewport(ui, |ui, viewport| {
+            let width = layout.display_width(viewport.width(), state.zoom);
+            actual_width = width;
+            let content = layout.size(width, viewport.size());
+            let (content_rect, _) = ui.allocate_exact_size(content, Sense::hover());
+            let visible = layout.visible(viewport, width);
+            let focus = target.filter(|i| visible.contains(i)).unwrap_or_else(|| {
+                visible
+                    .clone()
+                    .min_by_key(|&i| {
+                        let p = layout.page(i, width);
+                        let y = viewport.center().y;
+                        ((y - p.bottom()).max(p.top - y).max(0.) * 16.) as u32
                     })
-                    .collect::<Vec<_>>();
-                content_height += SBS_PAGE_MARGIN;
-                let content_width = viewport
-                    .width()
-                    .max(max_display_width + SBS_PAGE_MARGIN * 2.0)
-                    .max(1.0);
-                let (content_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(content_width, content_height.max(viewport.height())),
-                    Sense::hover(),
-                );
-
-                let visible_start =
-                    layouts.partition_point(|(top, size, _, _)| *top + size.y < viewport.top());
-                let visible_end =
-                    layouts.partition_point(|(top, _, _, _)| *top <= viewport.bottom());
-                let focus = requested_page.unwrap_or_else(|| {
-                    (visible_start..visible_end)
-                        .min_by(|&a, &b| {
-                            let distance = |index: usize| {
-                                (layouts[index].0 + layouts[index].1.y * 0.5 - viewport.center().y)
-                                    .abs()
-                            };
-                            distance(a).total_cmp(&distance(b))
-                        })
-                        .unwrap_or(state.page_index)
-                });
-                self.render_tx.set_viewport(
-                    document.document_epoch,
-                    visible_start
-                        .min(focus)
-                        .saturating_sub(PAGE_PREFETCH_RADIUS),
-                    visible_end
-                        .saturating_sub(1)
-                        .max(focus)
-                        .saturating_add(PAGE_PREFETCH_RADIUS),
-                    focus,
-                );
-
-                for (page_index, (top, display_size, page_width, page_height)) in
-                    layouts.iter().copied().enumerate()
-                {
-                    let left =
-                        content_rect.left() + (content_width - display_size.x).max(0.0) * 0.5;
-                    let rect = Rect::from_min_size(
-                        Pos2::new(left, content_rect.top() + top),
-                        display_size,
-                    );
-                    if requested_page == Some(page_index) {
-                        let animation = if self.settings.reduce_motion {
-                            egui::style::ScrollAnimation::none()
-                        } else {
-                            ui.style().scroll_animation
-                        };
-                        if let Some((_, fraction)) = state
-                            .destination_fraction
-                            .filter(|(page, _)| *page == page_index)
-                        {
-                            let position =
-                                Pos2::new(rect.left(), rect.top() + rect.height() * fraction);
-                            ui.scroll_to_rect_animation(
-                                Rect::from_min_size(position, Vec2::splat(1.0)),
-                                Some(Align::TOP),
-                                animation,
-                            );
-                        } else {
-                            ui.scroll_to_rect_animation(rect, Some(Align::Center), animation);
-                        }
-                    }
-                    if rect.intersects(ui.clip_rect())
-                        && document.document_epoch == self.document_epoch
-                    {
-                        let overlap = rect.intersect(ui.clip_rect());
-                        find_visible.push(VisiblePageRange {
-                            page_index,
-                            top_fraction: (overlap.top() - rect.top()) / rect.height(),
-                            bottom_fraction: (overlap.bottom() - rect.top()) / rect.height(),
-                            coverage: overlap.height() / rect.height(),
-                        });
-                    }
-                    if rect.intersects(ui.clip_rect()) && requested_page.is_none() {
-                        let distance = (rect.center().y - ui.clip_rect().center().y).abs();
-                        if distance < closest_distance {
-                            closest_distance = distance;
-                            closest_page = page_index;
-                        }
-                    }
-                    if !rect.intersects(ui.clip_rect().expand2(Vec2::new(120., 800.)))
-                        && requested_page != Some(page_index)
-                        && !(document.document_epoch == self.document_epoch
-                            && self.landing_page() == Some(page_index))
-                    {
-                        continue;
-                    }
-
-                    let response = ui.interact(
-                        rect,
-                        ui.id()
-                            .with(("sbs-page", document.document_epoch, page_index)),
-                        Sense::click(),
-                    );
-                    self.expose_page_text(
-                        &response,
-                        document.document_epoch,
-                        &document.path,
-                        page_index,
-                    );
-                    let placement = PagePlacement {
-                        rect,
-                        page_width,
-                        page_height,
-                    };
-                    let link_at_pointer = response
-                        .hover_pos()
-                        .and_then(|pos| placement.screen_to_pdf(pos))
-                        .and_then(|point| {
-                            self.page_link_at_pdf_for_epoch(
-                                document.document_epoch,
-                                page_index,
-                                point,
-                            )
-                        })
-                        .map(|(index, link)| {
-                            (
-                                index,
-                                link.destination_page.map_or_else(
-                                    || link.url.clone(),
-                                    |page| format!("Go to page {}", page + 1),
-                                ),
-                            )
-                        });
-                    if response.clicked() && self.active_tool == Tool::Select {
-                        clicked_link = link_at_pointer
-                            .as_ref()
-                            .map(|(index, _)| (page_index, *index));
-                    }
-                    let response = if let Some((_, tooltip)) = link_at_pointer {
-                        response
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(tooltip)
-                    } else {
-                        response
-                    };
-                    page_clicked |= response.clicked();
-                    let painter = ui.painter();
-                    let shadow = Shadow {
-                        offset: [0, 5],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(42),
-                    };
-                    painter.add(shadow.as_shape(rect, 2));
-                    painter.rect_filled(rect, 2, self.original_page_fill());
-                    painter.rect_stroke(
-                        rect,
-                        2,
-                        Stroke::new(1.0_f32, PAPER_STROKE),
-                        egui::StrokeKind::Inside,
-                    );
-                    if let Some(texture) = self.ensure_sbs_page_texture(
-                        ctx,
-                        document,
-                        page_index,
-                        display_zoom,
-                        page_width,
-                        page_height,
-                    ) {
-                        self.paint_page_texture(
-                            ctx,
-                            painter,
-                            rect,
-                            page_index,
-                            texture,
-                            document.document_epoch == self.document_epoch,
-                        );
-                    } else {
-                        self.draw_page_loading_placeholder(ctx, painter, rect, page_index);
-                    }
-                    if document.document_epoch == self.document_epoch {
-                        self.draw_find_page(
-                            ui,
-                            painter,
-                            PagePlacement {
-                                rect,
-                                page_width,
-                                page_height,
-                            },
-                            page_index,
-                        );
-                    }
-                }
-                if document.document_epoch == self.document_epoch
-                    && let Some(command) = self.pending_reading_scroll.take()
-                {
-                    reading_navigation::apply(ui, viewport, command, self.settings.reduce_motion);
-                }
+                    .unwrap_or_else(|| state.page_index.min(layout.len() - 1))
             });
+            state.page_index = focus;
+            let moving = now < state.settle_at
+                || state.viewport.is_some_and(|v| {
+                    target.is_none() && (viewport.min.to_vec2() - v.offset).length_sq() > 1.
+                });
+            let prefetch =
+                usize::from(!moving && self.texture_bytes() < TEXTURE_BUDGET_BYTES * 9 / 10);
+            let start = visible.start.saturating_sub(prefetch);
+            let end = visible.end.saturating_add(prefetch).min(layout.len());
+            self.render_tx
+                .set_viewport(epoch, start, end.saturating_sub(1).max(start), focus);
 
-        if document.document_epoch == self.document_epoch {
+            for page_index in visible.clone() {
+                let metrics = layout.page(page_index, width);
+                let (page_width, page_height) = (metrics.page_width, metrics.page_height);
+                let display_zoom = width / page_width;
+                let left = content_rect.left() + (content.x - width).max(0.) * 0.5;
+                let rect = Rect::from_min_size(
+                    Pos2::new(left, content_rect.top() + metrics.top),
+                    metrics.display_size,
+                );
+                if focused && rect.intersects(ui.clip_rect()) {
+                    let overlap = rect.intersect(ui.clip_rect());
+                    find_visible.push(VisiblePageRange {
+                        page_index,
+                        top_fraction: (overlap.top() - rect.top()) / rect.height(),
+                        bottom_fraction: (overlap.bottom() - rect.top()) / rect.height(),
+                        coverage: overlap.height() / rect.height(),
+                    });
+                }
+
+                let response = ui.interact(
+                    rect,
+                    ui.id()
+                        .with(("sbs-page", document.document_epoch, page_index)),
+                    Sense::click(),
+                );
+                self.expose_page_text(
+                    &response,
+                    document.document_epoch,
+                    &document.path,
+                    page_index,
+                );
+                let placement = PagePlacement {
+                    rect,
+                    page_width,
+                    page_height,
+                };
+                let link_at_pointer = response
+                    .hover_pos()
+                    .and_then(|pos| placement.screen_to_pdf(pos))
+                    .and_then(|point| {
+                        self.page_link_at_pdf_for_epoch(document.document_epoch, page_index, point)
+                    })
+                    .map(|(index, link)| {
+                        (
+                            index,
+                            link.destination_page.map_or_else(
+                                || link.url.clone(),
+                                |page| format!("Go to page {}", page + 1),
+                            ),
+                        )
+                    });
+                if response.clicked() && self.active_tool == Tool::Select {
+                    clicked_link = link_at_pointer
+                        .as_ref()
+                        .map(|(index, _)| (page_index, *index));
+                }
+                let response = if let Some((_, tooltip)) = link_at_pointer {
+                    response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(tooltip)
+                } else {
+                    response
+                };
+                page_clicked |= response.clicked();
+                let painter = ui.painter();
+                let shadow = Shadow {
+                    offset: [0, 5],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_black_alpha(42),
+                };
+                painter.add(shadow.as_shape(rect, 2));
+                painter.rect_filled(rect, 2, self.original_page_fill());
+                painter.rect_stroke(
+                    rect,
+                    2,
+                    Stroke::new(1.0_f32, PAPER_STROKE),
+                    egui::StrokeKind::Inside,
+                );
+                let key = (epoch, page_index);
+                let texture = self.ensure_sbs_page_texture(
+                    ctx,
+                    document,
+                    page_index,
+                    display_zoom,
+                    page_width,
+                    page_height,
+                    moving,
+                );
+                let has_preview = texture.is_some();
+                if let Some(texture) = texture {
+                    self.paint_page_texture(ctx, painter, rect, page_index, texture, focused);
+                }
+                if let Some(error) = self.sbs_render_errors.get(&key) {
+                    let retry = Rect::from_center_size(
+                        rect.intersect(ui.clip_rect()).center(),
+                        Vec2::new(128., 28.),
+                    );
+                    let response = ui
+                        .interact(retry, ui.id().with(("retry", key)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(error);
+                    painter.rect_filled(retry, 5., self.original_page_fill());
+                    painter.text(
+                        retry.center(),
+                        Align2::CENTER_CENTER,
+                        "Retry page",
+                        FontId::proportional(16.),
+                        self.app_palette().accent,
+                    );
+                    if response.clicked() {
+                        self.sbs_render_errors.remove(&key);
+                        ctx.request_repaint();
+                    }
+                } else if !has_preview {
+                    self.draw_page_loading_placeholder(ctx, painter, rect, page_index);
+                }
+                if focused {
+                    self.draw_find_page(ui, painter, placement, page_index);
+                }
+            }
+            // One neighbor on each side at rest. While moving, spend
+            // the render budget exclusively on pages actually on screen.
+            for i in (start..visible.start).chain(visible.end..end) {
+                let p = layout.page(i, width);
+                self.ensure_sbs_page_texture(
+                    ctx,
+                    document,
+                    i,
+                    width / p.page_width,
+                    p.page_width,
+                    p.page_height,
+                    false,
+                );
+            }
+            if focused && let Some(command) = self.pending_reading_scroll.take() {
+                reading_navigation::apply(ui, viewport, command, self.settings.reduce_motion);
+            }
+        });
+
+        if focused {
             self.visible_page_ranges = find_visible;
             self.find_rail(ui.painter(), output.inner_rect, document.page_count());
         }
-        state.page_index = closest_page;
-        if requested_page.is_some() {
-            state.scroll_target_page = None;
-            state.destination_fraction = None;
+        let next = comparison::Viewport {
+            width: actual_width,
+            size: output.inner_rect.size(),
+            offset: output.state.offset,
+        };
+        if target.is_none()
+            && state
+                .viewport
+                .is_some_and(|v| (v.offset - next.offset).length_sq() > 1.)
+        {
+            state.settle_at = now + 0.12;
         }
+        if state.settle_at > now {
+            ctx.request_repaint_after(Duration::from_secs_f64((state.settle_at - now).min(0.14)));
+        }
+        state.viewport = Some(next);
         (page_clicked, clicked_link)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_sbs_page_texture(
         &mut self,
         ctx: &Context,
@@ -10760,17 +10958,27 @@ impl PdfEditorApp {
         display_zoom: f32,
         page_width: f32,
         page_height: f32,
+        moving: bool,
     ) -> Option<PageTextureView> {
-        let render_scale = page_render_scale_for_zoom(ctx, display_zoom, page_width, page_height);
+        let full = page_render_scale_for_zoom(ctx, display_zoom, page_width, page_height);
         let cache_key = (document.document_epoch, page_index);
-        let is_current = self
-            .sbs_page_textures
-            .get(&cache_key)
-            .is_some_and(|texture| (texture.render_scale - render_scale).abs() < f32::EPSILON);
-        if !is_current {
-            self.request_sbs_page_render(ctx, document, page_index, display_zoom, render_scale);
+        let cached = self.sbs_page_textures.get(&cache_key);
+        let is_current = cached.is_some_and(|t| (t.render_scale - full).abs() < f32::EPSILON);
+        // Reuse existing pixels during a gesture. On a newly revealed page a
+        // small preview is enough until scrolling stops; replace it once.
+        if !(is_current
+            || self.sbs_render_errors.contains_key(&cache_key)
+            || (moving
+                && (cached.is_some() || self.sbs_pending_page_renders.contains_key(&cache_key))))
+        {
+            let fast = moving && page_width.max(page_height) * full > 920.;
+            let scale = if fast {
+                800. / page_width.max(page_height)
+            } else {
+                full
+            };
+            self.request_sbs_page_render(ctx, document, page_index, display_zoom, scale, fast);
         }
-
         let last_used = self.next_texture_access();
         self.sbs_page_textures.get_mut(&cache_key).map(|texture| {
             texture.last_used = last_used;
@@ -10788,6 +10996,7 @@ impl PdfEditorApp {
         page_index: usize,
         zoom: f32,
         render_scale: f32,
+        fast: bool,
     ) {
         let cache_key = (document.document_epoch, page_index);
         let mut key = PageRenderKey::new(document.document_epoch, page_index, render_scale);
@@ -10805,12 +11014,17 @@ impl PdfEditorApp {
             path: document.path.clone(),
             zoom,
             render_scale,
-            fast: false,
+            fast,
         };
         if let Err(error) = self.render_tx.send(request) {
             self.sbs_pending_page_renders.remove(&cache_key);
-            if !error.is_full() {
-                self.push_error_notice("PDF render worker stopped.");
+            if error.is_full() {
+                ctx.request_repaint_after(RENDER_POLL_INTERVAL);
+            } else {
+                self.comparison_render_error(
+                    cache_key,
+                    "The PDF render worker stopped.".to_owned(),
+                );
             }
         } else {
             ctx.request_repaint_after(RENDER_POLL_INTERVAL);
@@ -10827,6 +11041,10 @@ impl PdfEditorApp {
     ) {
         let max_texture_side = ctx.input(|input| input.max_texture_side);
         if rendered.width > max_texture_side || rendered.height > max_texture_side {
+            self.comparison_render_error(
+                (document_epoch, rendered.page_index),
+                "This image exceeds the graphics limit. Zoom out and retry.".into(),
+            );
             return;
         }
         let texture = ctx.load_texture(
@@ -12956,7 +13174,7 @@ impl eframe::App for PdfEditorApp {
         if !print_modal_open {
             let zoom_delta = ctx.input(|input| input.zoom_delta());
             let pdf_ctrl_wheel_zoom = self.view_mode == DocumentViewMode::Pdf
-                && ctx.input(|input| input.modifiers.ctrl)
+                && ctx.input(|input| input.modifiers.ctrl || self.sbs_mode.is_some())
                 && ctx.input(|input| input.pointer.hover_pos().is_some());
             if (zoom_delta - 1.0).abs() > f32::EPSILON && !pdf_ctrl_wheel_zoom {
                 self.set_zoom(self.target_zoom * zoom_delta);
@@ -13054,7 +13272,6 @@ impl eframe::App for PdfEditorApp {
             }
             if self.document.is_some()
                 && document_shortcuts_allowed
-                && self.sbs_mode.is_none()
                 && self.view_mode == DocumentViewMode::Pdf
             {
                 let viewport = self
@@ -15882,7 +16099,7 @@ fn compact_sbs_title(title: &str) -> String {
 }
 
 fn sbs_fit_scale(viewport_width: f32, max_page_width: f32) -> f32 {
-    ((viewport_width - SBS_PAGE_MARGIN * 2.0).max(80.0) / max_page_width.max(1.0)).clamp(0.1, 1.0)
+    ((viewport_width - SBS_PAGE_MARGIN * 2.0).max(1.0) / max_page_width.max(1.0)).min(1.0)
 }
 
 fn fit_page_zoom(viewport: Vec2, page_width: f32, page_height: f32, whole_page: bool) -> f32 {
@@ -15892,13 +16109,17 @@ fn fit_page_zoom(viewport: Vec2, page_width: f32, page_height: f32, whole_page: 
 }
 
 fn page_render_scale_for_zoom(ctx: &Context, zoom: f32, page_width: f32, page_height: f32) -> f32 {
-    let device_pixels_per_point = ctx.pixels_per_point().max(1.0);
-    let base_scale = (zoom * device_pixels_per_point * 1.25).clamp(0.25, 3.25);
-    let max_texture_side = ctx.input(|input| input.max_texture_side);
-    let safe_texture_side = max_texture_side.saturating_sub(16).max(256) as f32;
-    let page_side = page_width.max(page_height).max(1.0);
-    let max_scale = ((safe_texture_side / page_side) * 8.0).floor() / 8.0;
-    ((base_scale * 8.0).round() / 8.0).min(max_scale.max(0.25))
+    // Quantize by output pixels, not a fraction of a PDF point. A 600-dpi
+    // image can have a media box ten times wider than a letter-size page.
+    let side = page_width.max(page_height).max(1.);
+    let desired = (zoom * ctx.pixels_per_point().max(1.) * 1.25).min(3.25);
+    let safe_side = ctx
+        .input(|i| i.max_texture_side)
+        .saturating_sub(16)
+        .clamp(256, 8192) as f32;
+    let max_pixels = (8_000_000. / (page_width * page_height).max(1.)).sqrt();
+    let pixels = ((side * desired / 64.).ceil() * 64.).min(safe_side);
+    (pixels / side).min(max_pixels).min(3.25)
 }
 
 fn document_canvas_width(viewport_width: f32, max_page_width: f32) -> f32 {

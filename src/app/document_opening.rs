@@ -381,10 +381,18 @@ impl PdfEditorApp {
             // older source revision. Never reuse it after editing is enabled.
             self.opening_preview = None;
         }
+        let comparison_origin = if self
+            .open_into_sbs
+            .as_ref()
+            .is_some_and(|(_, target)| target == &path)
+        {
+            self.open_into_sbs.take().map(|(epoch, _)| epoch)
+        } else {
+            None
+        };
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                self.open_into_sbs = false;
                 let message = format!("Could not open this PDF: {error}");
                 self.startup_error = Some(message.clone());
                 self.push_retry_open_notice(message, path, options.activate);
@@ -394,7 +402,6 @@ impl PdfEditorApp {
         let tab = match self.tab_for_new_document(opened) {
             Ok(tab) => tab,
             Err(error) => {
-                self.open_into_sbs = false;
                 self.push_retry_open_notice(
                     format!("Could not open this PDF: {error}"),
                     path,
@@ -424,9 +431,13 @@ impl PdfEditorApp {
             // speculative request here can start before the worker knows the focus.
             self.start_review_precompute_if_eligible(ctx);
         }
-        if self.open_into_sbs && self.tabs.len() >= 2 {
-            self.open_into_sbs = false;
-            self.toggle_sbs_mode(ctx);
+        if let Some(origin) = comparison_origin
+            && self.document_epoch == origin
+            && self.sbs_mode.is_none()
+            && let Some(peer) = self.tabs.last().map(|t| t.document_epoch)
+            && peer != origin
+        {
+            self.begin_comparison(origin, peer, ctx);
         }
         ctx.request_repaint();
     }

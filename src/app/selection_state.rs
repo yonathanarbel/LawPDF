@@ -33,9 +33,86 @@ pub(super) fn selected_text(
     (!text.is_empty()).then_some(text)
 }
 
+/// Image-only PDFs have no native glyphs. Use a recognizer's actual word
+/// boxes on demand and subdivide only for dragging within a word. Keep
+/// cached native text, clipboard order and Find byte ranges unchanged.
+pub(super) fn install_scan_chars(
+    document: &mut LoadedDocument,
+    page_index: usize,
+    page: &crate::model::OcrPage,
+    prior_text: Option<&str>,
+) {
+    let (Some(info), Some(Some(chars))) = (
+        document.pages.get(page_index),
+        document.text_chars.get_mut(page_index),
+    ) else {
+        return;
+    };
+    if page.words.is_empty() || !page.valid_words() {
+        return;
+    }
+    if !chars.is_empty()
+        && !chars.iter().all(|c| c.ch.is_whitespace())
+        && !prior_text.is_some_and(|old| chars.iter().map(|c| c.ch).eq(old.chars()))
+    {
+        return;
+    }
+    let mut glyphs = Vec::with_capacity(page.text.chars().count());
+    let character = |ch, rect: Option<PdfRect>| PageTextChar {
+        ch,
+        rect,
+        font_size: rect.map(|r| r.height()),
+        bold: false,
+        italic: false,
+    };
+    let mut offset = 0;
+    for word in page.words.iter() {
+        glyphs.extend(page[offset..word.start].chars().map(|c| character(c, None)));
+        let text = &page[word.start..word.end];
+        let start = glyphs.len();
+        glyphs.extend(text.chars().map(|c| character(c, None)));
+        let word_chars = &mut glyphs[start..];
+        let rect = word.page_rect(info.width, info.height);
+        let steps = word_chars
+            .iter()
+            .filter(|c| !crate::hebrew::is_mark(c.ch) && !crate::hebrew::is_format(c.ch))
+            .count()
+            .max(1);
+        let step = rect.width() / steps as f32;
+        let mut pos = 0;
+        let mut last = None;
+        let letters = word_chars.len();
+        let mut assign = |i: usize| {
+            let c = &mut word_chars[i];
+            if !crate::hebrew::is_mark(c.ch) && !crate::hebrew::is_format(c.ch) {
+                let x = rect.left + pos as f32 * step;
+                last = Some(PdfRect::new(x, rect.bottom, x + step, rect.top));
+                pos += 1;
+            }
+            *c = character(c.ch, last);
+        };
+        if crate::hebrew::contains(text) {
+            for i in crate::hebrew::resolved_order(text, None).0 {
+                assign(i);
+            }
+        } else {
+            for i in 0..letters {
+                assign(i);
+            }
+        }
+        offset = word.end;
+    }
+    glyphs.extend(page[offset..].chars().map(|c| character(c, None)));
+    *chars = glyphs.into();
+}
+
 pub(super) fn word_bounds(chars: &[PageTextChar], index: usize) -> Option<(usize, usize)> {
     let character = chars.get(index)?.ch;
-    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '’');
+    let in_word = |c: char| {
+        c.is_alphanumeric()
+            || crate::hebrew::is_mark(c)
+            || matches!(c, '_' | '\'' | '’' | '״' | '׳')
+    };
     if !in_word(character) {
         return (!character.is_whitespace()).then_some((index, index));
     }
@@ -440,6 +517,46 @@ mod tests {
         assert!(copied(&dragging).is_empty());
         let released = frame(&mut app, 0.3, vec![button(last, false)]);
         assert_eq!(copied(&released), vec!["Select"]);
+    }
+
+    #[test]
+    fn scanned_hebrew_words_are_selectable_in_reading_order_without_overwriting_native_text() {
+        let (mut app, _, _) = annotation_saving::tests::fixture();
+        let doc = app.document.as_mut().unwrap();
+        let page = crate::model::OcrPage {
+            text: "בית המשפט".into(),
+            bilingual: true,
+            words: vec![
+                crate::model::OcrWord::from_pixels(0..6, [70., 10., 20., 10.], (100., 100.))
+                    .unwrap(),
+                crate::model::OcrWord::from_pixels(7..17, [30., 10., 35., 10.], (100., 100.))
+                    .unwrap(),
+            ]
+            .into(),
+        };
+        install_scan_chars(doc, 0, &page, None);
+        assert!(doc.text_chars[0].is_none(), "do not expand unopened pages");
+        doc.text_chars[0] = Some(Arc::from([]));
+        install_scan_chars(doc, 0, &page, None);
+        let chars = doc.text_chars[0].as_deref().unwrap();
+        assert_eq!(chars.len(), 9);
+        assert!(
+            chars[0].rect.unwrap().left > chars[2].rect.unwrap().left
+                && chars[2].rect.unwrap().left > chars[4].rect.unwrap().left
+        );
+        assert!(chars[3].rect.is_none());
+        let (start, end) = word_bounds(chars, 6).unwrap();
+        assert_eq!(
+            selected_text(&doc.text_chars, TextSelection::new(0, start, end)).as_deref(),
+            Some("המשפט")
+        );
+        assert_eq!(
+            selected_text(&doc.text_chars, TextSelection::new(0, 0, 8)).as_deref(),
+            Some("בית המשפט")
+        );
+        doc.text_chars[0] = Some(super::tests::chars("Original").into());
+        install_scan_chars(doc, 0, &page, None);
+        assert_eq!(doc.text_chars[0].as_ref().unwrap()[0].ch, 'O');
     }
 
     #[test]

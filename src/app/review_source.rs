@@ -241,6 +241,42 @@ mod tests {
     }
 
     #[test]
+    fn hebrew_review_retains_logical_search_and_source_pages() {
+        let engine = crate::pdf_backend::PdfEngine::new().unwrap();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ocr/hebrew-native.pdf");
+        let mut source = engine.load_document(&path).unwrap();
+        let native = engine.load_page_text(&path, 0).unwrap();
+        source.native_text[0] = native.clone();
+        source.text_chars[0] = Some(engine.load_page_text_chars(&path, 0).unwrap().into());
+        let mut request = LiquidMode2Request {
+            document_epoch: 1,
+            path,
+            title: "חוזה".into(),
+            pages: vec![],
+            deep_source_lines: vec![],
+            use_pymupdf_blocks: false,
+            use_pp_footnote_regions: false,
+            external_emissions_path: None,
+            runtime_choice: Default::default(),
+            preview_only: false,
+            skip_progressive_preview: true,
+        };
+        ReviewInput::capture(&source, &[], 1).prepare(&mut request);
+        assert_eq!(request.pages[0], native.trim());
+        let review = crate::liquid2::prepare_liquid_mode2_document(request).unwrap();
+        for term in ["בית המשפט העליון", "פסק דין", "סעיף 12", "Contract law"]
+        {
+            let hits = search_state::review_search_hits(&review, term);
+            assert!(!hits.is_empty(), "Missing {term} in {:?}", review.blocks);
+            assert_eq!(
+                page_for_block(&review, hits[0].block_index.unwrap()),
+                Some(0)
+            );
+        }
+    }
+
+    #[test]
     fn opening_preview_snapshot_stops_at_limit_and_shares_glyphs() {
         let (mut app, _, _) = annotation_saving::tests::fixture();
         let doc = app.document.as_mut().unwrap();

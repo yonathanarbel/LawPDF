@@ -144,7 +144,7 @@ impl PdfEditorApp {
                     Pos2::new(x - 2. - (n as f32).log2().min(5.), viewport.top() + y),
                     Pos2::new(x, viewport.top() + y),
                 ],
-                Stroke::new(1.4, MUTED_INK),
+                Stroke::new(1.4_f32, MUTED_INK),
             );
             last = y;
         }
@@ -159,7 +159,7 @@ impl PdfEditorApp {
                     Pos2::new(viewport.right() - 12., y),
                     Pos2::new(viewport.right() - 2., y),
                 ],
-                Stroke::new(3., INK),
+                Stroke::new(3.0_f32, INK),
             );
         }
     }
@@ -222,7 +222,7 @@ pub(super) fn paint_find_rect(
                     rect.bottom(),
                 ),
             ],
-            Stroke::new(2., Color32::from_rgb(121, 68, 23)),
+            Stroke::new(2.0_f32, Color32::from_rgb(121, 68, 23)),
         );
         if t < 1. {
             painter.ctx().request_repaint();

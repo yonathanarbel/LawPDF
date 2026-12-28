@@ -6,6 +6,7 @@ pub(super) struct LocalRun {
     cancel: Arc<AtomicBool>,
     prior: Vec<OcrPageState>,
     changed: bool,
+    pub(super) completed: usize,
 }
 
 impl Drop for LocalRun {
@@ -21,8 +22,14 @@ impl PdfEditorApp {
     }
 
     pub(super) fn ocr_language_control(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.ocr_bilingual, "Hebrew + English OCR")
-            .on_hover_text("Use both languages for local OCR. A Hebrew Find query also selects this option automatically.");
+        if self.search_state.open && crate::hebrew::contains(&self.search_state.query) {
+            let mut on = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut on, "Hebrew + English OCR"))
+                .on_disabled_hover_text("Enabled automatically for this Hebrew search.");
+        } else {
+            ui.checkbox(&mut self.ocr_bilingual, "Hebrew + English OCR")
+                .on_hover_text("Read both languages on this computer. A Hebrew search also selects this option automatically.");
+        }
     }
 
     pub(super) fn draw_local_ocr_button(&mut self, ui: &mut egui::Ui, label: &str) -> bool {
@@ -91,12 +98,7 @@ impl PdfEditorApp {
         self.start_local_for(self.document_epoch, self.local_bilingual(), None);
     }
 
-    pub(super) fn start_local_for(
-        &mut self,
-        epoch: u64,
-        bilingual: bool,
-        save: Option<(PathBuf, Vec<(f32, f32)>)>,
-    ) {
+    pub(super) fn start_local_for(&mut self, epoch: u64, bilingual: bool, save: Option<PathBuf>) {
         if self.local_ocr_jobs.contains_key(&epoch) {
             return;
         }
@@ -160,6 +162,7 @@ impl PdfEditorApp {
             start_page: index,
             bilingual,
             cached,
+            page_sizes: doc.pages.iter().map(|p| (p.width, p.height)).collect(),
             save,
             cancel: cancel.clone(),
         };
@@ -172,6 +175,7 @@ impl PdfEditorApp {
                         cancel,
                         prior,
                         changed: false,
+                        completed: initial_completed,
                     },
                 );
                 if epoch == self.document_epoch {
@@ -211,16 +215,13 @@ impl PdfEditorApp {
         let current = self.is_current_document(epoch, &event.path);
         let job = self.local_ocr_jobs.get_mut(&epoch);
         let local = job.is_some();
-        let (states, progress, status, chat, name) = if current {
+        let (states, progress, status, chat, document) = if current {
             (
                 &mut self.ocr_states,
                 &mut self.ocr_progress,
                 &mut self.status,
                 &mut self.chat_ui.state,
-                self.document
-                    .as_ref()
-                    .map(|d| d.title.clone())
-                    .unwrap_or_default(),
+                self.document.as_mut().expect("current OCR document"),
             )
         } else if let Some(tab) = self
             .tabs
@@ -232,7 +233,7 @@ impl PdfEditorApp {
                 &mut tab.ocr_progress,
                 &mut tab.status,
                 &mut tab.chat_state,
-                tab.document.title.clone(),
+                &mut tab.document,
             )
         } else {
             return false;
@@ -255,7 +256,7 @@ impl PdfEditorApp {
                         .unwrap_or(OcrPageState::Idle);
                 }
             }
-            let message = format!("{name} · {status}");
+            let message = format!("{} · {status}", crate::hebrew::file_label(&document.title));
             match event.state {
                 OcrPageState::Failed(_) => self.push_error_notice(message),
                 OcrPageState::Empty => self.push_warning_notice(message),
@@ -277,7 +278,8 @@ impl PdfEditorApp {
         }
         let Some(state) = states.get_mut(event.page_index) else {
             if let OcrPageState::Failed(err) = event.state {
-                self.push_error_notice(format!("{name} · {err}"));
+                let message = format!("{} · {err}", crate::hebrew::file_label(&document.title));
+                self.push_error_notice(message);
             }
             return false;
         };
@@ -292,8 +294,17 @@ impl PdfEditorApp {
         } else {
             event.state
         };
+        if done && let Some(page) = state.page() {
+            selection_state::install_scan_chars(
+                document,
+                event.page_index,
+                page,
+                previous.and_then(OcrPageState::text),
+            );
+        }
         if let Some(job) = job {
             job.changed |= done;
+            job.completed += usize::from(done || failed);
         }
         if done && chat.messages.is_empty() {
             chat.document_context = None;
@@ -302,7 +313,8 @@ impl PdfEditorApp {
         }
         if !local && let OcrPageState::Failed(error) = state {
             let msg = format!(
-                "{name} · OCR failed on page {}: {error}",
+                "{} · OCR failed on page {}: {error}",
+                crate::hebrew::file_label(&document.title),
                 event.page_index + 1
             );
             self.push_error_notice(msg);

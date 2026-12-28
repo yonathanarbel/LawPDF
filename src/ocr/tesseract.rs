@@ -11,6 +11,12 @@ fn command() -> Result<Command, String> {
             .ok()
             .and_then(|p| p.parent().map(|p| p.join("ocr")))
             .ok_or("Could not locate the LawPDF OCR folder.")?;
+        // Exercise the staged binaries before packaging on Windows CI.
+        // Installed builds only resolve the engine next to LawPDF.
+        #[cfg(test)]
+        let dir = std::env::var_os("LAWPDF_WINDOWS_OCR_DIR")
+            .map(PathBuf::from)
+            .unwrap_or(dir);
         let exe = dir.join("tesseract.exe");
         let mut cmd = if exe.is_file() {
             let mut cmd = Command::new(exe);

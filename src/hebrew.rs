@@ -42,24 +42,84 @@ pub(crate) fn rtl_first(text: &str) -> bool {
 /// Visual character index -> source character index, with combining marks
 /// attached to their base. Applying the bidi algorithm to a physical RTL
 /// line also recovers its logical runs (including embedded Latin and numbers).
-pub(crate) fn line_order(line: &str, base: Option<Level>) -> Vec<usize> {
+pub(crate) fn resolved_order(line: &str, base: Option<Level>) -> (Vec<usize>, Vec<bool>) {
+    order_with_levels(line, base, false)
+}
+
+fn order_with_levels(line: &str, base: Option<Level>, physical: bool) -> (Vec<usize>, Vec<bool>) {
     let bidi = BidiInfo::new(line, base);
     let mut order = Vec::with_capacity(line.chars().count());
+    let mut directions = Vec::with_capacity(order.capacity());
     let mut start = 0;
     for para in &bidi.paragraphs {
-        let mut levels = Vec::new();
+        let mut levels = bidi.reordered_levels(para, para.range.clone());
+        if physical && para.level.is_rtl() {
+            // In x order, a Latin title followed by a dash and a section
+            // number would absorb that number into the Latin run (UAX #9
+            // rule W7). Keep the separated number with the Hebrew citation.
+            for (i, ch) in line[para.range.clone()].char_indices() {
+                if !matches!(ch, '—' | '–' | '|') {
+                    continue;
+                }
+                let i = para.range.start + i;
+                let after = &line[i + ch.len_utf8()..para.range.end];
+                let digits = after.trim_start();
+                if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                let end = para.range.end - digits.len();
+                let before = &line[para.range.start..i];
+                let start = para.range.start + before.trim_end().len();
+                if start < i && end > i + ch.len_utf8() {
+                    levels[start..end].fill(Level::rtl());
+                }
+            }
+        }
+        let mut cluster_levels = Vec::new();
         let mut clusters = Vec::new();
         for (offset, cluster) in line[para.range.clone()].grapheme_indices(true) {
             let end = start + cluster.chars().count();
-            levels.push(bidi.levels[para.range.start + offset]);
+            let level = levels[para.range.start + offset];
+            cluster_levels.push(level);
+            directions.resize(end, level.is_rtl());
             clusters.push(start..end);
             start = end;
         }
-        for index in BidiInfo::reorder_visual(&levels) {
-            order.extend(clusters[index].clone());
+        for i in BidiInfo::reorder_visual(&cluster_levels) {
+            order.extend(clusters[i].clone());
         }
     }
-    order
+    (order, directions)
+}
+
+// egui does not apply Unicode bidirectional mirroring. In legal citations
+// this matters in particular for (א), [1984] and nested subsection numbers.
+const PAIRS: [(char, char); 6] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('<', '>'),
+    ('«', '»'),
+    ('‹', '›'),
+];
+
+pub(crate) fn display_char(ch: char, rtl: bool) -> char {
+    if rtl
+        && matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '«' | '»' | '‹' | '›'
+        )
+    {
+        for (a, b) in PAIRS {
+            if ch == a {
+                return b;
+            }
+            if ch == b {
+                return a;
+            }
+        }
+    }
+    ch
 }
 
 pub(crate) fn visual_line(line: &str) -> std::borrow::Cow<'_, str> {
@@ -67,21 +127,87 @@ pub(crate) fn visual_line(line: &str) -> std::borrow::Cow<'_, str> {
         return line.into();
     }
     let chars: Vec<_> = line.chars().collect();
-    line_order(line, None)
+    let (order, rtl) = resolved_order(line, None);
+    order
         .into_iter()
-        .map(|i| chars[i])
+        .map(|i| display_char(chars[i], rtl[i]))
         .collect::<String>()
         .into()
+}
+
+// PDFium may already have mirrored just one of the two brackets in a
+// physical pair. Reconcile complete pairs for the bidi pass, leaving
+// unpaired characters (including continuations on the next line) alone.
+fn physical_brackets(line: &mut [char]) {
+    for (open, close) in PAIRS {
+        if open == '<' {
+            continue;
+        } // inequalities need not be paired
+        let positions: Vec<_> = line
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ch)| (ch == open || ch == close).then_some(i))
+            .collect();
+        if positions.is_empty() || positions.len() % 2 != 0 {
+            continue;
+        }
+        let mut depth = 0i32;
+        let balanced = positions.iter().all(|&i| {
+            depth += if line[i] == open { 1 } else { -1 };
+            depth >= 0
+        }) && depth == 0;
+        if balanced {
+            continue;
+        }
+        for pair in positions.chunks_exact(2) {
+            line[pair[0]] = open;
+            line[pair[1]] = close;
+        }
+    }
+}
+
+/// Keep the familiar filename extension on the right of the tab. Only
+/// display labels change; the real path and accessibility name stay logical.
+pub(crate) fn file_label(name: &str) -> String {
+    if contains(name)
+        && let Some((stem, suffix)) = name.rsplit_once('.')
+        && suffix.eq_ignore_ascii_case("pdf")
+    {
+        format!("{}.{suffix}", visual_line(stem))
+    } else {
+        visual_line(name).into_owned()
+    }
 }
 
 /// PDFium can return RTL letters within each word but put the words
 /// left-to-right. Recover physical order first, then use bidi levels, moving
 /// glyph boxes with their characters. Do not guess at lines without geometry.
-pub(crate) fn order_pdf_text(chars: &mut [PageTextChar]) {
-    for line in chars.split_mut(|c| matches!(c.ch, '\r' | '\n')) {
+pub(crate) fn order_pdf_text(chars: &mut [PageTextChar], baselines: &[u8]) {
+    let (mut page_hebrew, mut page_latin) = (0usize, 0usize);
+    for c in chars
+        .iter()
+        .filter(|c| c.ch.is_alphabetic() && !is_mark(c.ch))
+    {
+        if is_hebrew(c.ch) {
+            page_hebrew += 1;
+        } else {
+            page_latin += 1;
+        }
+    }
+    let page_rtl = page_hebrew > page_latin;
+    for (index, line) in chars.split_mut(|c| matches!(c.ch, '\r' | '\n')).enumerate() {
         if !line.iter().any(|c| is_hebrew(c.ch)) || line.len() < 2 {
             continue;
         }
+        // Project onto the printed baseline before recovering word order.
+        // Keep the original glyph rectangles for highlights and selection.
+        let quarter_turns = baselines.get(index).copied().unwrap_or(0);
+        let span = |r: crate::model::PdfRect| match quarter_turns {
+            1 => (-r.top, -r.bottom),
+            2 => (-r.right, -r.left),
+            3 => (r.bottom, r.top),
+            _ => (r.left, r.right),
+        };
         let mut clusters: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
         let mut usable = true;
         for (i, c) in line.iter().enumerate() {
@@ -93,7 +219,8 @@ pub(crate) fn order_pdf_text(chars: &mut [PageTextChar]) {
             }
             let x = c
                 .rect
-                .map(|r| (r.left + r.right) * 0.5)
+                .map(span)
+                .map(|(a, b)| (a + b) * 0.5)
                 .filter(|x| x.is_finite());
             if x.is_none() && !c.ch.is_whitespace() && !is_format(c.ch) {
                 usable = false;
@@ -108,11 +235,10 @@ pub(crate) fn order_pdf_text(chars: &mut [PageTextChar]) {
         // Its neighboring *characters* can be at the far ends of two RTL
         // words. Interpolate between the closest edges of the two *words*.
         let extent = |word: &[PageTextChar]| {
-            word.iter()
-                .filter_map(|c| c.rect)
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(left, right), r| {
-                    (left.min(r.left), right.max(r.right))
-                })
+            word.iter().filter_map(|c| c.rect).map(span).fold(
+                (f32::INFINITY, f32::NEG_INFINITY),
+                |(left, right), (a, b)| (left.min(a), right.max(b)),
+            )
         };
         let mut index = 0;
         while index < clusters.len() {
@@ -154,23 +280,38 @@ pub(crate) fn order_pdf_text(chars: &mut [PageTextChar]) {
             continue;
         }
         let physical: Vec<_> = clusters.into_iter().flat_map(|(_, r)| r).collect();
-        let text: String = physical.iter().map(|&i| line[i].ch).collect();
-        let rtl = text
-            .chars()
-            .filter(|c| is_hebrew(*c) && c.is_alphabetic())
-            .count();
-        let ltr = text
-            .chars()
-            .filter(|c| !is_hebrew(*c) && c.is_alphabetic())
-            .count();
-        let base = if rtl >= ltr {
-            Level::rtl()
-        } else {
-            Level::ltr()
-        };
+        let mut glyphs: Vec<_> = physical.iter().map(|&i| line[i].ch).collect();
+        physical_brackets(&mut glyphs);
+        let mut depth = 0usize;
+        let (mut rtl, mut ltr) = (0usize, 0usize);
+        for &ch in &glyphs {
+            if matches!(ch, '(' | '[' | '{') {
+                depth += 1;
+            }
+            if matches!(ch, ')' | ']' | '}') {
+                depth = depth.saturating_sub(1);
+            }
+            if depth == 0 && ch.is_alphabetic() && !is_mark(ch) {
+                if is_hebrew(ch) {
+                    rtl += 1;
+                } else {
+                    ltr += 1;
+                }
+            }
+        }
+        let right_hebrew = glyphs
+            .iter()
+            .rev()
+            .find(|c| c.is_alphabetic() && !is_mark(**c))
+            .is_some_and(|c| is_hebrew(*c));
+        let is_rtl = rtl >= ltr || (page_rtl && rtl > 0 && right_hebrew);
+        let base = if is_rtl { Level::rtl() } else { Level::ltr() };
+        let text: String = glyphs.iter().collect();
+        let (order, directions) = order_with_levels(&text, Some(base), true);
         let original = line.to_vec();
-        for (c, idx) in line.iter_mut().zip(line_order(&text, Some(base))) {
+        for (c, idx) in line.iter_mut().zip(order) {
             *c = original[physical[idx]].clone();
+            c.ch = display_char(glyphs[idx], directions[idx]);
         }
     }
 }
@@ -185,8 +326,38 @@ mod tests {
         assert_eq!(visual_line("סעיף 123 לחוק"), "קוחל 123 ףיעס");
         assert_eq!(visual_line("Law 12 סעיף"), "Law 12 ףיעס");
         assert_eq!(visual_line("בֵּית"), "תיבֵּ");
+        assert_eq!(visual_line("סעיף 12(א) לחוק"), "קוחל (א)12 ףיעס");
+        assert_eq!(
+            visual_line("Article 4 (בית המשפט)"),
+            "Article 4 (טפשמה תיב)"
+        );
         assert!(rtl_first("12. בית המשפט"));
         assert!(!rtl_first("Law 12"));
+    }
+
+    #[test]
+    fn citations_in_real_pdfs_preserve_subsection_numbers_and_mixed_titles() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ocr/hebrew-citations.pdf");
+        let pdf = crate::pdf_backend::PdfEngine::new().unwrap();
+        let actual = pdf.load_page_text(&path, 0).unwrap();
+        let chars = pdf.load_page_text_chars(&path, 0).unwrap();
+        assert_eq!(chars.iter().map(|c| c.ch).collect::<String>(), actual);
+        assert_eq!(
+            actual.lines().collect::<Vec<_>>(),
+            [
+                "סעיף 12(א) לחוק החוזים",
+                "בית (המשפט) העליון",
+                "בתיק 1234/25 (2026) הוחלט",
+                "סעיף 15(ב)(2)",
+                "סעיף 12 — Civil Rights Act",
+                "Article 4 (בית המשפט)",
+                "בג״ץ 1234/25 – פסק דין",
+                "הסכם פשרה – ע״א 146/97",
+                "א. הסדר בין 2 הצדדים",
+                "חקיקה (חוק בתי המשפט) [1984]"
+            ]
+        );
     }
 
     #[test]
@@ -202,12 +373,12 @@ mod tests {
                 italic: false,
             })
             .collect::<Vec<_>>();
-        order_pdf_text(&mut glyphs);
+        order_pdf_text(&mut glyphs, &[]);
         assert_eq!(glyphs.iter().map(|c| c.ch).collect::<String>(), "פסק דין");
         assert_eq!(glyphs[0].rect.unwrap().left, 70.);
         assert_eq!(glyphs[6].rect.unwrap().left, 10.);
         let again = glyphs.clone();
-        order_pdf_text(&mut glyphs);
+        order_pdf_text(&mut glyphs, &[]);
         assert_eq!(glyphs.iter().map(|c| c.ch).collect::<String>(), "פסק דין");
         assert_eq!(glyphs[0].rect, again[0].rect);
     }

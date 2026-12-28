@@ -143,3 +143,55 @@ fn review_frame_cost() {
         }
     }
 }
+
+/// Compare fixed-cost pane rendering against longer documents with mixed
+/// scan resolutions. The fake raster queue keeps disk and GPU time separate.
+#[test]
+#[ignore = "headless comparison benchmark"]
+fn comparison_frame_cost() {
+    for count in [200, 2000, 10000] {
+        let (mut app, ctx, _worker) = annotation_saving::tests::fixture();
+        let document = app.document.as_mut().unwrap();
+        document.page_count = count;
+        document.pages = (0..count)
+            .map(|p| {
+                let factor = [1., 1.5, 2., 1.][p % 4];
+                crate::model::PageInfo::new(612. * factor, 792. * factor)
+            })
+            .collect();
+        document.native_text = vec![String::new(); count];
+        document.native_text_loaded = vec![true; count];
+        document.text_chars = vec![None; count];
+        document.links = vec![vec![]; count];
+        let mut peer = document.clone();
+        peer.title = "Comparison".into();
+        peer.path = "other.pdf".into();
+        let mut tab = app.active_tab_snapshot(peer);
+        tab.document_epoch = 8;
+        app.tabs.push(tab);
+        app.settings.reduce_motion = true;
+        app.toggle_sbs_mode(&ctx);
+        let frame = |app: &mut PdfEditorApp, step| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1470., 920.))),
+                time: Some(step as f64 / 60.),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_sbs_document(ui, ctx));
+            });
+            started.elapsed()
+        };
+        for step in 0..10 {
+            frame(&mut app, step);
+        }
+        let mut samples: Vec<_> = (10..190).map(|step| frame(&mut app, step)).collect();
+        let mid = median(&mut samples);
+        eprintln!(
+            "Comparison {count} pages per pane, 180 frames: median {} us, p95 {} us",
+            mid.as_micros(),
+            samples[171].as_micros()
+        );
+    }
+}

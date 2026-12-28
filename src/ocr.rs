@@ -90,6 +90,21 @@ pub fn local_ocr_engine() -> Result<LocalOcrEngine, String> {
     choose_engine(false)
 }
 
+#[cfg(test)]
+pub(crate) fn can_test_bilingual_ocr() -> bool {
+    match choose_engine(true) {
+        Ok(_) => true,
+        Err(message) => {
+            assert!(
+                !cfg!(windows) || std::env::var_os("LAWPDF_WINDOWS_OCR_DIR").is_none(),
+                "The staged Windows OCR engine must support Hebrew: {message}"
+            );
+            eprintln!("Skipping optional Tesseract Hebrew integration check: {message}");
+            false
+        }
+    }
+}
+
 fn choose_engine(bilingual: bool) -> Result<LocalOcrEngine, String> {
     if bilingual {
         return tesseract::available(true);
@@ -1008,8 +1023,7 @@ mod tests {
 
     #[test]
     fn bilingual_scan_job_saves_a_located_searchable_copy() {
-        if let Err(message) = choose_engine(true) {
-            eprintln!("Skipping optional Tesseract Hebrew integration check: {message}");
+        if !can_test_bilingual_ocr() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1024,7 +1038,8 @@ mod tests {
             start_page: 0,
             bilingual: true,
             cached: vec![None],
-            save: Some((target.clone(), vec![(612., 792.)])),
+            page_sizes: vec![(612., 792.)],
+            save: Some(target.clone()),
             cancel: Default::default(),
         }
         .spawn(tx)
@@ -1065,6 +1080,51 @@ mod tests {
     }
 
     #[test]
+    fn blank_scan_reports_no_readable_text_and_leaves_the_destination_untouched() {
+        if !can_test_bilingual_ocr() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("blank.pdf");
+        let target = dir.path().join("existing.pdf");
+        let mut doc =
+            lopdf::Document::load_mem(include_bytes!("../tests/fixtures/ocr/hebrew-scan.pdf"))
+                .unwrap();
+        let id = doc.get_pages()[&1];
+        doc.get_object_mut(id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .remove(b"Contents");
+        doc.save(&source).unwrap();
+        std::fs::write(&target, b"previous file").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        LocalJob {
+            epoch: 11,
+            path: source,
+            start_page: 0,
+            bilingual: true,
+            cached: vec![None],
+            page_sizes: vec![(612., 792.)],
+            save: Some(target.clone()),
+            cancel: Default::default(),
+        }
+        .spawn(tx)
+        .unwrap();
+        let events: Vec<_> = rx.iter().collect();
+        let last = events.last().unwrap();
+        assert!(
+            last.finished && matches!(last.state, OcrPageState::Failed(_)),
+            "{events:?}"
+        );
+        assert!(
+            last.status.as_deref().unwrap().contains("no readable text"),
+            "{events:?}"
+        );
+        assert_eq!(std::fs::read(target).unwrap(), b"previous file");
+    }
+
+    #[test]
     fn cancelled_job_keeps_its_cache_and_never_writes_an_unfinished_file() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.pdf");
@@ -1076,7 +1136,8 @@ mod tests {
             start_page: 0,
             bilingual: false,
             cached: vec![Some("recognized text".into())],
-            save: Some((target.clone(), vec![(612., 792.)])),
+            page_sizes: vec![(612., 792.)],
+            save: Some(target.clone()),
             cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
         .spawn(tx)

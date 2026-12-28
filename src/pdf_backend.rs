@@ -836,6 +836,8 @@ fn extract_text_chars(
     excluded: &[bool],
     style: bool,
 ) -> Vec<PageTextChar> {
+    let mut line_index = 0;
+    let mut baselines = Vec::new();
     let mut chars = text_page
         .chars()
         .iter()
@@ -844,6 +846,15 @@ fn extract_text_chars(
             let ch = char.unicode_char()?;
             if ch == '\0' {
                 return None;
+            }
+            if matches!(ch, '\r' | '\n') {
+                line_index += 1;
+            } else if line_index >= baselines.len() && crate::hebrew::is_hebrew(ch) {
+                // PDFium reports clockwise angles in the original PDF space.
+                // A rotated scan may have a counter-rotated text layer.
+                let angle = char.angle_degrees().unwrap_or(0.);
+                baselines.resize(line_index + 1, 0);
+                baselines[line_index] = (angle / 90.).round() as u8 % 4;
             }
             let rect = char
                 .loose_bounds()
@@ -891,8 +902,8 @@ fn extract_text_chars(
             })
         })
         .collect::<Vec<_>>();
-    if chars.iter().any(|c| crate::hebrew::is_hebrew(c.ch)) {
-        crate::hebrew::order_pdf_text(&mut chars);
+    if !baselines.is_empty() {
+        crate::hebrew::order_pdf_text(&mut chars, &baselines);
     }
     chars
 }

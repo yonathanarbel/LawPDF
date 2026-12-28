@@ -444,7 +444,7 @@ impl PdfEditorApp {
         });
         let side_width = side_galley.as_ref().map_or(0.0, |galley| galley.size().x);
         let mut job = LayoutJob::simple_singleline(
-            full_title.clone(),
+            crate::hebrew::file_label(&full_title),
             FontId::proportional(14.5),
             text_color,
         );
@@ -571,7 +571,7 @@ impl PdfEditorApp {
             Sense::hover(),
         );
         let inner = row.shrink2(Vec2::new(32.0, 0.0));
-        let title_text = identity.title.to_uppercase();
+        let title_text = crate::hebrew::visual_line(&identity.title).to_uppercase();
         let title_size = if inner.width() < 900.0 { 22.0 } else { 27.0 };
         let mut job = LayoutJob::default();
         job.append(
@@ -580,7 +580,11 @@ impl PdfEditorApp {
             TextFormat {
                 font_id: masthead_font(title_size),
                 color: self.app_palette().ink,
-                extra_letter_spacing: title_size * 0.2,
+                extra_letter_spacing: if crate::hebrew::contains(&title_text) {
+                    0.
+                } else {
+                    title_size * 0.2
+                },
                 ..Default::default()
             },
         );
@@ -604,7 +608,7 @@ impl PdfEditorApp {
         let flank_width = ((inner.width() - title_rect.width()) * 0.5 - 28.0).max(60.0);
         let authors = ui.fonts_mut(|fonts| {
             fonts.layout_job(small_caps_job(
-                &identity.authors,
+                &crate::hebrew::visual_line(&identity.authors),
                 13.0,
                 self.app_palette().muted,
                 flank_width,
@@ -612,7 +616,7 @@ impl PdfEditorApp {
         });
         let citation = ui.fonts_mut(|fonts| {
             fonts.layout_job(small_caps_job(
-                &identity.citation,
+                &crate::hebrew::visual_line(&identity.citation),
                 13.0,
                 self.app_palette().muted,
                 flank_width,
@@ -648,7 +652,7 @@ impl PdfEditorApp {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &identity.title)
         });
         if title_truncated {
-            title_response.on_hover_text(&identity.title);
+            title_response.on_hover_text(crate::hebrew::visual_line(&identity.title).as_ref());
         }
 
         // The double rule under the title line.
@@ -767,7 +771,7 @@ impl PdfEditorApp {
             return;
         }
         // Centre: the view switch.
-        let switch_width = 300.0_f32.min(inner.width() * 0.34);
+        let switch_width = if self.sbs_mode.is_some() { 336. } else { 300. };
         let switch_rect = Rect::from_center_size(
             Pos2::new(inner.center().x, inner.center().y),
             Vec2::new(switch_width, ACTION_ROW_HEIGHT),
@@ -787,6 +791,7 @@ impl PdfEditorApp {
                 .layout(egui::Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                if self.sbs_mode.is_none() {
                 let visible = self.sidebar_visible();
                 let toggle = toolbar_icon_button(
                     ui,
@@ -801,6 +806,7 @@ impl PdfEditorApp {
                 );
                 if toggle.clicked() {
                     self.set_sidebar_visible(!visible);
+                }
                 }
                 self.draw_contents_menu(ui, ctx);
             },
@@ -827,10 +833,26 @@ impl PdfEditorApp {
                 if self.view_mode == DocumentViewMode::LiquidMode2 {
                     self.draw_reading_menu(ui);
                 }
-                self.draw_file_actions(ui, ctx, has_document);
-                ui.add_space(8.0);
-                let find_width = (ui.available_width() - 8.0).clamp(90.0, 230.0);
-                self.draw_find_field(ui, ctx, has_document, find_width);
+                if compact_actions(ctx) {
+                    if toolbar_icon_button(ui, ToolbarIcon::Open, false, true, "Open PDF").clicked()
+                    {
+                        self.open_dialog(ctx);
+                    }
+                } else {
+                    self.draw_file_actions(ui, ctx, has_document);
+                }
+                if ui.available_width() < 105. {
+                    if ui
+                        .add_enabled(has_document, egui::Button::new("Find…"))
+                        .clicked()
+                    {
+                        self.focus_search(ctx);
+                    }
+                } else {
+                    ui.add_space(6.);
+                    let find_width = (ui.available_width() - 18.).min(230.);
+                    self.draw_find_field(ui, ctx, has_document, find_width);
+                }
             },
         );
     }
@@ -856,6 +878,7 @@ impl PdfEditorApp {
         })
         .sum::<f32>()
             + 2.0 * ui.spacing().item_spacing.x;
+        let item_width = item_width + if self.sbs_mode.is_some() { 38. } else { 0. };
         ui.add_space(((width - item_width) * 0.5).max(0.0));
         let palette = self.app_palette();
         let color = |active: bool| if active { palette.accent } else { palette.muted };
@@ -972,7 +995,11 @@ impl PdfEditorApp {
             );
         }
         job.append(
-            &place_text,
+            &if ui.available_width() < 190. {
+                String::new()
+            } else {
+                crate::hebrew::visual_line(&place_text).into_owned()
+            },
             0.0,
             TextFormat {
                 font_id: FontId::proportional(16.0),
@@ -1404,6 +1431,10 @@ impl PdfEditorApp {
         };
         toolbar_icon_menu_button(ui, ToolbarIcon::Overflow, true, "More", |ui| {
             ui.set_min_width(260.0);
+            if compact_actions(ctx) {
+                ui.horizontal(|ui| self.draw_file_actions(ui, ctx, has_document));
+                ui.separator();
+            }
             let ocr_active = self.ocr_is_active();
             if has_document {
                 self.ocr_language_control(ui);
@@ -1550,6 +1581,9 @@ impl PdfEditorApp {
 
     /// Floating markup bar. Drag it by its grip; double-click the grip to send it home.
     pub(super) fn draw_markup_bar(&mut self, ctx: &Context) {
+        if self.sbs_mode.is_some() {
+            return;
+        }
         let Some(area) = self.chrome.document_rect else {
             return;
         };
@@ -1786,8 +1820,17 @@ impl PdfEditorApp {
         }
         bar_separator(ui);
 
-        // Size: PDF zoom in the original, text size in Review Mode.
         let review = self.view_mode == DocumentViewMode::LiquidMode2 && self.sbs_mode.is_none();
+        self.draw_zoom_controls(ui, has_document, review);
+        if !review {
+            bar_separator(ui);
+            self.draw_bar_page_controls(ui);
+        }
+        bar_separator(ui);
+        self.draw_bar_save_state(ui);
+    }
+
+    fn draw_zoom_controls(&mut self, ui: &mut egui::Ui, has_document: bool, review: bool) {
         let (label, zoom_out_tip, zoom_in_tip) = if review {
             (
                 format!("{:.0}%", self.liquid_text_scale * 100.0),
@@ -1819,12 +1862,67 @@ impl PdfEditorApp {
             }
         }
 
-        if !review {
-            bar_separator(ui);
-            self.draw_bar_page_controls(ui);
+    }
+
+    /// The comparison reader has no editing overlays. Keep navigation and
+    /// scan controls below the page, including on small laptop displays.
+    pub(super) fn draw_comparison_controls(&mut self, ctx: &Context) {
+        let Some(mode) = self.sbs_mode else { return };
+        let left = mode.left_epoch == self.document_epoch;
+        let palette = self.app_palette();
+        let frame = egui::Frame::NONE
+            .fill(palette.bar)
+            .inner_margin(Margin::symmetric(12, 4))
+            .stroke(Stroke::new(1.0_f32, palette.rule));
+        egui::TopBottomPanel::bottom("comparison-controls")
+            .exact_height(42.)
+            .frame(frame)
+            .show(ctx, |ui| {
+                let width = ui.available_width();
+                ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                    quiet_buttons(ui);
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    if width >= 570. {
+                        let pane = if left { "Left PDF" } else { "Right PDF" };
+                        ui.label(RichText::new(pane).strong().color(palette.accent))
+                            .on_hover_text("Click a pane to use the controls there. Choose Solo to annotate.");
+                        bar_separator(ui);
+                    }
+                    self.draw_bar_page_controls(ui);
+                    if width > 450. {
+                        bar_separator(ui);
+                        self.draw_zoom_controls(ui, true, false);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let menu = if width >= 600. { "Local OCR" } else { "OCR" };
+                        ui.menu_button(menu, |ui| self.draw_comparison_ocr_menu(ui, left));
+                        bar_separator(ui);
+                        let mut linked = self.sbs_link.is_some();
+                        let link = if width >= 510. { "Link scrolling" } else { "Link" };
+                        let help = "Line up the pages first, then scroll either document to move both. Zoom stays independent.";
+                        if ui.toggle_value(&mut linked, link).on_hover_text(help).changed() {
+                            self.set_comparison_link(linked);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_comparison_ocr_menu(&mut self, ui: &mut egui::Ui, left: bool) {
+        ui.set_min_width(212.);
+        self.ocr_language_control(ui);
+        ui.separator();
+        let run = if left { "Run OCR on left PDF" } else { "Run OCR on right PDF" };
+        if self.draw_local_ocr_button(ui, run) {
+            ui.close();
         }
-        bar_separator(ui);
-        self.draw_bar_save_state(ui);
+        self.draw_pair_ocr_button(ui);
+        if ui.add_enabled(!self.ocr_is_active(), egui::Button::new("Save searchable copy…"))
+            .on_hover_text(LOCAL_OCR_SAVE_HOVER).clicked()
+        {
+            self.start_local_ocr_save();
+            ui.close();
+        }
     }
 
     fn draw_bar_page_controls(&mut self, ui: &mut egui::Ui) {
@@ -1996,7 +2094,7 @@ impl PdfEditorApp {
         }
         let galley = ctx.fonts_mut(|fonts| {
             let mut job = LayoutJob::simple(
-                text,
+                crate::hebrew::visual_line(&text).into_owned(),
                 FontId::proportional(14.0),
                 self.app_palette().muted.gamma_multiply(alpha),
                 (bar.width() + 120.0).max(320.0),
@@ -2062,6 +2160,15 @@ fn reveal_document_in_file_manager(path: &Path) -> Result<(), String> {
 }
 
 /// Icon buttons without a resting fill or border: they show themselves on hover.
+fn compact_actions(ctx: &Context) -> bool {
+    ctx.content_rect().width()
+        < if cfg!(target_os = "windows") {
+            1260.
+        } else {
+            1110.
+        }
+}
+
 fn quiet_buttons(ui: &mut egui::Ui) {
     let dark = ui.visuals().dark_mode;
     let accent = theme::for_ui(ui).accent;

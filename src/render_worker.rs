@@ -969,20 +969,12 @@ fn coalesce_render_request(
     request_rx: &Receiver<RenderRequest>,
     backlog: &mut VecDeque<RenderRequest>,
 ) -> RenderRequest {
-    let Some((document_epoch, page_index, path, thumbnail)) = coalescing_target(&request) else {
+    if coalescing_target(&request).is_none() {
         return request;
-    };
+    }
 
     while let Ok(next) = request_rx.try_recv() {
-        let replaces_current = coalescing_target(&next).is_some_and(
-            |(next_epoch, next_page, next_path, next_thumbnail)| {
-                next_epoch == document_epoch
-                    && next_page == page_index
-                    && next_path == path
-                    && next_thumbnail == thumbnail
-            },
-        );
-
+        let replaces_current = coalescing_target(&next) == coalescing_target(&request);
         if replaces_current {
             request = next;
         } else {
@@ -993,14 +985,34 @@ fn coalesce_render_request(
     request
 }
 
-fn coalescing_target(request: &RenderRequest) -> Option<(u64, usize, PathBuf, bool)> {
+// The two views have separate caches and separate pending requests. An
+// editor raster hides LawPDF's overlays, a comparison raster includes them.
+// Dropping one in favor of the other would leave a pane waiting forever.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RasterTarget {
+    Editor,
+    Comparison,
+    Thumbnail,
+}
+
+fn coalescing_target(
+    request: &RenderRequest,
+) -> Option<(u64, usize, &std::path::Path, RasterTarget)> {
     match request {
         RenderRequest::Page { key, path, .. } => {
-            Some((key.document_epoch, key.page_index, path.clone(), false))
+            let target = if key.editor_annotations {
+                RasterTarget::Editor
+            } else {
+                RasterTarget::Comparison
+            };
+            Some((key.document_epoch, key.page_index, path, target))
         }
-        RenderRequest::Thumbnail { key, path, .. } => {
-            Some((key.document_epoch, key.page_index, path.clone(), true))
-        }
+        RenderRequest::Thumbnail { key, path, .. } => Some((
+            key.document_epoch,
+            key.page_index,
+            path,
+            RasterTarget::Thumbnail,
+        )),
         _ => None,
     }
 }
@@ -1307,6 +1319,41 @@ mod tests {
                 render_scale: 1.5,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn coalescing_preserves_both_the_editor_and_comparison_rasters() {
+        let mut backlog = VecDeque::new();
+        push_coalesced(&mut backlog, page_request(2, 1.0));
+        for scale in [0.75, 1.25] {
+            let mut page = page_request(2, scale);
+            if let RenderRequest::Page { key, .. } = &mut page {
+                key.editor_annotations = false;
+            }
+            push_coalesced(&mut backlog, page);
+        }
+        assert_eq!(backlog.len(), 2);
+        assert!(matches!(
+            backlog[0],
+            RenderRequest::Page {
+                key: PageRenderKey {
+                    editor_annotations: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            backlog[1],
+            RenderRequest::Page {
+                key: PageRenderKey {
+                    editor_annotations: false,
+                    ..
+                },
+                render_scale: 1.25,
+                ..
+            }
         ));
     }
 
