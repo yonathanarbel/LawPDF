@@ -42,7 +42,19 @@ try {
     }
     foreach ($file in $files.Keys) {
         $path = Join-Path $data $file
-        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/$dataCommit/$file" -OutFile $path
+        # GitHub's raw-file CDN can briefly return 503. Retry the pinned
+        # URL without relaxing verification or substituting another model.
+        $uri = "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/$dataCommit/$file"
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                Invoke-WebRequest -Uri $uri -OutFile $path -TimeoutSec 90 -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 5) { throw }
+                Write-Warning "OCR asset download failed for $file (attempt $attempt). Retrying."
+                Start-Sleep -Seconds ([int][Math]::Pow(2, $attempt))
+            }
+        }
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $files[$file]) {
             throw "OCR data checksum mismatch for $file."
         }
